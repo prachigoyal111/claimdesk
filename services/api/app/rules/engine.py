@@ -169,6 +169,7 @@ def compute_flags(claim: dict, policy: dict, garage: dict, prior_claims: list, p
         flags.append("LATE_INTIMATION")
 
     duplicate_of = None
+    dup_found = False
     for c in prior_claims:
         if c.get("policy_no") != claim.get("policy_no"):
             continue
@@ -177,8 +178,9 @@ def compute_flags(claim: dict, policy: dict, garage: dict, prior_claims: list, p
         other = _d(str(c.get("incident_date")))
         if abs((incident - other).days) <= 3:
             duplicate_of = c.get("claim_id")
+            dup_found = True
             break
-    if duplicate_of:
+    if dup_found:
         flags.append("DUPLICATE_SUSPECTED")
 
     gross = sum(int(l.get("amount_inr") or 0) for l in (claim.get("estimate") or []))

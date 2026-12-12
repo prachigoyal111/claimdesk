@@ -12,6 +12,8 @@ DATA = Path(__file__).resolve().parents[1] / "data"
 port = sys.argv[1] if len(sys.argv) > 1 else "8000"
 BASE = f"http://localhost:{port}"
 
+failures = 0
+
 
 def post(path, body=None):
     req = urllib.request.Request(
@@ -44,7 +46,6 @@ else:
 practice = json.load(open(DATA / "practice_claims.json"))["claims"]
 expected = {e["claim_id"]: e for e in json.load(open(DATA / "practice_expected.json"))["expected"]}
 
-failures = 0
 for c in practice:
     post("/api/admin/reset")
     got = post("/api/claims", c)

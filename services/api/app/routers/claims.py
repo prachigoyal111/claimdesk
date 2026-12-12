@@ -335,7 +335,7 @@ def file_claim(body: dict, db: Session = Depends(get_db)):
     }
 
     prior = [
-        {"status": c.status, "incident_date": c.incident_date, "policy_no": c.policy_no}
+        {"claim_id": c.claim_id, "status": c.status, "incident_date": c.incident_date, "policy_no": c.policy_no}
         for c in db.query(Claim).filter(Claim.policy_no == policy_no).all()
     ]
     garage_dict = {"garage_id": garage.garage_id, "name": garage.name, "network": garage.network}
@@ -498,7 +498,7 @@ def submit_survey(claim_id: str, body: SurveyBody, db: Session = Depends(get_db)
         "estimate": claim.estimate,
     }
     prior = [
-        {"status": c.status, "incident_date": c.incident_date, "policy_no": c.policy_no}
+        {"claim_id": c.claim_id, "status": c.status, "incident_date": c.incident_date, "policy_no": c.policy_no}
         for c in db.query(Claim).filter(Claim.policy_no == claim.policy_no).all()
         if c.claim_id != claim.claim_id
     ]
@@ -878,7 +878,7 @@ def upload_documents(claim_id: str, body: DocsUpload, db: Session = Depends(get_
     }
     garage = db.query(Garage).filter(Garage.garage_id == claim.garage_id).first()
     prior = [
-        {"status": c.status, "incident_date": c.incident_date, "policy_no": c.policy_no}
+        {"claim_id": c.claim_id, "status": c.status, "incident_date": c.incident_date, "policy_no": c.policy_no}
         for c in db.query(Claim).filter(Claim.policy_no == claim.policy_no).all()
         if c.claim_id != claim.claim_id
     ]
