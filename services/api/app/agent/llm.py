@@ -2,7 +2,7 @@
 pip dependencies are needed. Configuration comes from env vars or the
 gitignored services/api/.env file:
 
-    CLAIMDESK_LLM_BASE_URL  e.g. https://lpu-hack.ackodev.com/openai
+    CLAIMDESK_LLM_BASE_URL  e.g. https://your-gateway.example.com/openai
     CLAIMDESK_LLM_API_KEY   bearer token
     CLAIMDESK_LLM_MODEL     e.g. vultr/glm-5.3-flash
 
