@@ -3,13 +3,13 @@
 **Car insurance claims without the runaround** — for the customer on their worst day,
 and the ops person handling claim #200.
 
-Built for the ACKO AI-led Buildathon (12 Dec 2026). Three gated levels, all shipped:
+Built for the ACKO AI-led Buildathon (12 Dec 2026):
 
 | Level | What | Status |
 |---|---|---|
-| **L1** (50%) | End-to-end product: customer files → ops works → customer sees every update | ✅ |
-| **L2** (30%) | The claims playbook automated in pure code: payout, flags, triage R1–R8, notifications, SLA | ✅ golden-checked |
-| **L3** (20%) | Ops copilot agent: explains claims, drafts replies, answers questions — grounded, read-only | ✅ |
+| **L1** (50%) | The product itself: a customer app, an ops desk, everything wired end to end | ✅ |
+| **L2** (30%) | The claims playbook automated as pure Python: payouts, flags, triage, notifications, SLA | ✅ |
+| **L3** (20%) | A copilot for the ops desk that reads the claim so the human can decide faster | ✅ |
 
 ---
 
@@ -27,8 +27,8 @@ Then:
 - **Ops desk** — http://localhost:3001 — the queue, the surveyor workspace, the decision panel, the copilot
 - **API docs** — http://localhost:8000/docs (interactive OpenAPI)
 
-Seeded identities to try: `MP-1004` / reg `TN-10-GH-1357` (Kavya, clean policy) ·
-`MP-1005` (expired policy → R1) · `MP-1008` (zero-dep exhausted, 2 approved claims).
+The database comes pre-seeded with a dozen policies and a handful of claims in
+various states, so there's something to look at right away.
 
 ---
 
@@ -48,24 +48,29 @@ flowchart LR
     E --> DB
 ```
 
-One shared database, three processes. The heart is `services/api/app/rules/engine.py` —
-a **pure module** (dicts in, dicts out; no DB, no HTTP, no LLM). Filing, document
-uploads, survey submissions, decisions and the SLA job all route through the same
-`evaluate()` — one source of truth, which is why the golden check can be exact.
+One shared database, three processes. The heart of the project is
+`services/api/app/rules/engine.py` — a pure Python module that takes dicts in and
+returns dicts out, with no database, no HTTP and no LLM inside it. Filing a claim,
+uploading documents, submitting a survey, making a decision, running the SLA job —
+all of them end up in the same `evaluate()` call. One engine, used everywhere, which
+is what makes the whole thing testable.
 
-### Surveyor-first model (the design decision that shaped the UX)
+### Why the customer never fills an estimate
 
-The customer never provides estimates. They describe what happened in their own words,
-pick a garage, upload documents and photos. A **surveyor** validates documents, reviews
-the photo wall and files the itemised damage copy from the ops side. Their assessment
-automatically satisfies the `REPAIR_ESTIMATE` document requirement. The judges'
-contract (a claim filed *with* an estimate triages instantly) is untouched.
+Early versions put the repair-estimate burden on the customer, which felt wrong —
+nobody getting a bumper fixed knows what a grille costs. So the flow works like a
+real claims desk instead: the customer describes what happened in their own words,
+picks a garage, uploads documents and photos. A **surveyor** then validates the
+documents, goes through the photo wall and files the itemised damage copy from the
+ops side. Their assessment doubles as the `REPAIR_ESTIMATE` document, so the customer
+is never asked to chase a garage for paperwork.
 
 ---
 
 ## The playbook, automated (L2)
 
-Everything below is pure code in `rules/engine.py` — deterministic, explainable, instant.
+The whole ops playbook lives in `rules/engine.py` as plain code — same rules every
+time, and every answer can be traced back to a line of Python.
 
 **Payout (Part A of the playbook)**
 - M-2/M-3: ₹1,000 compulsory deductible; theft pays IDV − ₹1,000; result clamped to [0, IDV]
@@ -90,67 +95,81 @@ Everything below is pure code in `rules/engine.py` — deterministic, explainabl
 | R7 | payout ≤ ₹25,000 and in-network garage | FAST_TRACK_APPROVED |
 | R8 | anything else | MANUAL_REVIEW |
 
-**B4 discipline**: rejections are **never** automatic. A `REJECT_RECOMMENDED` claim
-notifies nobody but the ops desk; a human confirms through the decision panel, and
-the reason goes to the customer verbatim. Integrity warnings (duplicate lines,
-labour-heavy estimates, job-card padding, part mismatch) warn ops — they never auto-decide.
+**On rejections (B4):** nothing is ever rejected automatically. A claim that trips an
+exclusion lands in `REJECT_RECOMMENDED` and waits there — the customer sees nothing,
+the ops desk sees everything. A human confirms through the decision panel, and whatever
+reason they write goes to the customer word for word. The same philosophy applies to
+estimate warnings (a line listed twice, labour eating 40% of the bill, suspicious
+"handling charges"): the engine flags them for a person to judge, never acts alone.
 
-**SLA (B5) + escalation layer on top**
-- S1/S2: docs-pending claims get a reminder every 72h (max 3), then auto-close at 15 days
-- S3: reviews pending > 48h breach → ops lead notified, and the customer gets one
-  honest "running late" update (deduped — sent once, even if the job runs a hundred times)
-- **Pre-breach clocks**: every non-terminal status has a countdown (48h reviews, 24h
-  rejection confirmations, 48h surveys, 72h customer waits). At 80% of the limit a claim
-  enters the **Urgent attention** bar pinned atop the ops queue — red for company-side
-  breaches, amber for customer-side waits. The system speaks *before* the promise breaks.
+**SLA (B5), plus a nudge before things go wrong**
+- S1/S2: a claim waiting on documents gets a reminder every 72 hours (three at most),
+  then closes itself after 15 quiet days
+- S3: a review that sits past 48 hours is a breach — the ops lead finds out, and the
+  customer gets one honest "running late" message. Once, not every time the job runs.
+- We also added a layer the playbook doesn't ask for: every open claim carries a
+  countdown. When a claim burns through 80% of its time, it appears in an
+  **Urgent attention** bar at the top of the ops queue — red when we've broken a
+  promise to a customer, amber when we're simply waiting on one. Better to see the
+  deadline coming than to meet it by surprise.
 
 ---
 
 ## What each app does
 
-**Customer app (:3000)** — file in plain language (description keywords pre-suggest
-parts), upload documents with **real backend validation** (expired licence → flagged
-as an M-6 exclusion at filing time; FIR before the incident → rejected; RC commercial
-class → warning), live depreciated payout preview while typing, two-way chat, and a
-track page with the full notification outbox, per-line payout breakdown and document status.
+**Customer app (:3000)** — the customer describes what happened in their own words
+(the description alone suggests likely parts and prices), picks a garage, uploads
+documents and photos. Documents are genuinely checked as they arrive: a licence that
+expired before the incident gets flagged as an exclusion on the spot, an FIR dated
+before the accident is bounced back, a commercial vehicle class raises a warning. The
+payout preview updates line by line as the claim takes shape, chat stays open
+throughout, and the tracking page shows every notification, every document's status
+and the full payout maths.
 
-**Ops desk (:3001)** — 4-lane queue + the Urgent attention bar; surveyor workspace with
-garage-copy parsing and itemised estimate tools; document validation notes; photo wall
-with review audit; the decision panel (the only path to APPROVED/REJECTED — amount +
-reason go to the customer verbatim); and the **copilot**.
+**Ops desk (:3001)** — the queue in four lanes, with the Urgent attention bar above
+them when deadlines get close. The surveyor's workspace parses garage copies and helps
+build the itemised estimate. Document checks, the photo wall, and a decision panel
+that is the only road to approved or rejected — the amount and reason written there
+reach the customer exactly as typed. And the copilot, described below.
 
-**Copilot (L3, `agent/`)** — four capabilities, each with an LLM path and a
-deterministic fallback: *Explain* (why is this claim here, how was the payout computed),
-*Next step* (one concrete action, SLA-aware), *Draft reply* (you type intent, it writes
-the message, you press Send), *Ask* (free Q&A over the record). Grounding is structural:
-the model receives a serialized digest of the claim — trace, payout, document checks,
-SLA clock, chat — and never claim-state write access. Answers are labelled
-`✨ <model>` or `⚙️ deterministic` honestly.
+**Copilot (L3, `agent/`)** — a small assistant built into every claim page. It can
+explain the claim (why it's stuck here, how the payout was computed), suggest the next
+step, draft a reply to the customer from a one-line instruction, and answer questions
+about the record. Two things keep it trustworthy: it only ever sees the claim's own
+data — engine trace, payout maths, document checks, chat history — and it can't change
+anything. Drafts don't send until a human presses Send; decisions still happen only in
+the decision panel. If an LLM endpoint is configured, it phrases the answers; if not,
+the same answers come from plain code, and the UI says which one you're reading.
 
 ---
 
 ## Verification
 
 ```bash
-# Golden check — the judges' shape: 7 practice claims + SLA actions, exact match
+# Runs the seven practice claims from the playbook and compares every
+# result (status, flags, payout, missing docs, notifications) with the
+# expected answers, plus the scheduled SLA job. Everything must match.
 services/api/venv/bin/python scripts/check_practice.py
 
-# Rule audit — 111 boundary checks on the pure engine (every M-rule, flag boundary, R-order, S-rule)
+# Pokes at the engine directly: depreciation tables, the zero-dep limit,
+# every flag and triage rule, the SLA job — including the awkward
+# boundary values where rules are easy to get subtly wrong.
 services/api/venv/bin/python scripts/audit_rules.py
 
-# API audit — 19 router-level checks (contract shape, live zero-dep counter, duplicate detection, reset fidelity)
-python3 scripts/audit_api.py   # with the API running
+# Same idea, but through the running API, so the wiring gets tested too.
+python3 scripts/audit_api.py   # needs the API up on :8000
 ```
 
-`audit_rules.py` exists because a pure-unit test with hand-built fixtures once passed
-while the wired API missed the same rule (DUPLICATE_SUSPECTED never fired through the
-router — the audit caught it, the fix is in). Both suites are kept as regression fences.
+The API audit exists for a reason. At one point the engine flagged duplicate
+claims perfectly in tests, but the live API never did — the two were passing
+slightly different data. It took this audit to catch that, which is why both
+suites stayed in the repo.
 
 ---
 
-## API (Part C contract + app endpoints)
+## API
 
-Contract endpoints (field names exactly as the playbook requires):
+The three endpoints the playbook specifies, with field names exactly as required:
 
 | Endpoint | Body | Returns |
 |---|---|---|
@@ -158,18 +177,17 @@ Contract endpoints (field names exactly as the playbook requires):
 | `POST /api/claims` | one claim, `practice_claims.json` shape | `{claim_id, status, flags, estimated_payable_inr, missing_documents, notifications}` |
 | `POST /api/admin/run-sla` | `{"now": "2026-12-12T18:00:00"}` | `{actions: [{claim_id, action}]}` |
 
-App endpoints: `/api/claims/{id}` (detail), `/survey`, `/documents` (upload +
-validation), `/decision` (approve with amount / reject — the only path to a terminal
-review state), `/chat`, `/photos`, `/message`, `/estimate/preview`, `/estimate/suggest`,
-`/estimate/parse-garage-copy`, `/claims/{id}/copilot` (L3), `/copilot/status`.
-
-All timestamps IST, no timezone suffix.
+Beyond those, the apps talk to the API through endpoints for claim detail, survey
+submission, document upload and validation, the decision panel, two-way chat, photos,
+estimate tools and the copilot. Interactive docs for all of it live at
+http://localhost:8000/docs. All timestamps are IST without a timezone suffix.
 
 ---
 
 ## Copilot model configuration
 
-OpenAI-compatible, pluggable via the gitignored `services/api/.env` (real env vars win):
+The copilot talks to any OpenAI-compatible endpoint. Configuration lives in the
+gitignored `services/api/.env` (environment variables work too, and win if both exist):
 
 ```
 CLAIMDESK_LLM_BASE_URL=https://...   # any OpenAI-compatible gateway
@@ -177,35 +195,38 @@ CLAIMDESK_LLM_API_KEY=sk-...
 CLAIMDESK_LLM_MODEL=vultr/glm-5.3-flash
 ```
 
-No key? Every capability falls back to its deterministic path — **the demo cannot
-break on stage**. Reasoning models need token headroom; the client handles it.
+No key? Everything still works — the copilot answers from its deterministic path
+instead, and the UI shows which mode produced each answer. One note for anyone wiring
+up a reasoning model: they spend tokens thinking before they answer, so the token
+budget needs headroom. The client already accounts for this.
 
 ---
 
-## Honest limitations
+## What it can't do (yet)
 
-- The provided buildathon models are **text-only** — so there is no real OCR or
-  computer vision. Document "validation" runs on typed key fields (licence number,
-  expiry, issue date, FIR date, RC class); the uploaded image is stored for the ops
-  desk to cross-check. Photo "review" is a human gallery + audit, not CV.
-- The copilot's LLM phrasing depends on an external endpoint; without it, answers come
-  from the deterministic path (labelled as such in the UI).
-- Zero-dep exhaustion currently counts approvals by claim status + policy year; the
-  policy-year window is per the playbook (start_date → end_date).
+- The models available for this buildathon are text-only, so there's no real OCR or
+  image understanding. Document checks run on the fields a customer types (licence
+  number, expiry, issue date, FIR date, RC class) while the uploaded image is kept
+  for the ops desk to look at. Photo review is a gallery and an audit trail, not
+  computer vision. Both are the first things we'd add with a multimodal model.
+- The copilot's phrasing quality depends on the configured endpoint; without one it
+  speaks in plainer, more mechanical sentences.
+- Zero-dep exhaustion is counted from claim statuses within the policy year, per the
+  playbook's definition of "approved".
 
 ## Repo structure
 
 ```
-apps/customer/     React app — file & track (:3000)
-apps/ops/          React app — queue, survey, decide, copilot (:3001)
+apps/customer/     React app — file & track a claim (:3000)
+apps/ops/          React app — queue, survey workspace, decisions, copilot (:3001)
 services/api/
-  app/rules/       engine.py (pure L2 engine) · vocab.py · suggest.py (deterministic catalogs)
-  app/agent/       llm.py · context.py (grounded digest) · copilot.py
+  app/rules/       engine.py (the whole playbook, pure Python) · vocab.py · suggest.py (parts catalog & parsing)
+  app/agent/       llm.py (model client) · context.py (the claim digest the copilot reads) · copilot.py
   app/routers/     claims · estimate · lookups · admin · agent
   app/models.py    SQLAlchemy models (SQLite)
-data/              seed + practice data (incl. practice_expected.json)
-scripts/           check_practice.py (golden) · audit_rules.py · audit_api.py
-DECISION_LOG.md    every design decision, dated, with the reasoning
+data/              seed data and the practice claims with their expected answers
+scripts/           check_practice.py · audit_rules.py · audit_api.py
+DECISION_LOG.md    a dated log of every design decision and why we made it
 ```
 
 ## Stack
