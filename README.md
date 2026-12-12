@@ -32,7 +32,7 @@ Detailed diagram: see README section "Architecture diagram" (Mermaid) — added 
 
 - [x] Level 1: end-to-end flow (customer files → ops queue → ops acts → customer sees update), audit trail, outbox, reset, durability
 - [x] Level 2: full playbook engine — payout with depreciation/zero-dep/deductible/IDV cap, B2 flags, triage R1–R8 (first match wins), NCB advisory, notifications outbox, SLA job (S1–S3, scheduled + on-demand), API contract — **golden-checked: all 7 practice claims + SLA actions match `practice_expected.json`** (run `services/api/venv/bin/python scripts/check_practice.py`)
-- [ ] Level 3: agent (planned: ops reviewer copilot, only after PO go-ahead)
+- [x] Level 3: agent — ops copilot (explain the claim · next-best-action · draft customer reply · free Q&A), grounded on the claim record, read-only over claim state (drafts send only via a human press), pluggable LLM via env vars with a deterministic fallback so the demo never breaks
 
 ## Customer tools (all served by the same pure engine as triage)
 

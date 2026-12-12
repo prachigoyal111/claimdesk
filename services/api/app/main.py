@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .database import Base, SessionLocal, engine
 from .models import Claim, Policy
-from .routers import admin, claims, estimate, lookups
+from .routers import admin, agent, claims, estimate, lookups
 from .seed import seed_db
 from .utils import now_ist
 
@@ -59,6 +59,7 @@ app.include_router(lookups.router)
 app.include_router(claims.router)
 app.include_router(estimate.router)
 app.include_router(admin.router)
+app.include_router(agent.router)
 app.mount("/api/uploads", StaticFiles(directory=str(UPLOADS)), name="uploads")
 
 

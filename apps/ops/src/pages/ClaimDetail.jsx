@@ -29,7 +29,6 @@ async function api_post(path, body) {
 }
 
 const inr = (n) => `₹${(n || 0).toLocaleString("en-IN")}`;
-
 const REQUIRED_DOCS = {
   accident: ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"],
   theft: ["RC", "DRIVING_LICENCE", "FIR", "BOTH_KEYS"],
@@ -47,6 +46,149 @@ const DOC_LABELS = {
 const PART_TYPES = ["metal", "plastic", "rubber", "fibreglass", "glass", "paint", "labour"];
 
 const TERMINAL_STATUSES_SET = new Set(["APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"]);
+
+const COPILOT_TABS = [
+  { id: "explain", label: "Explain", hint: "Why is this claim where it is?" },
+  { id: "next_action", label: "Next step", hint: "What should I do right now?" },
+  { id: "draft", label: "Draft reply", hint: "Write the customer message for me" },
+  { id: "ask", label: "Ask", hint: "Anything about this claim's record" },
+];
+
+function CopilotPanel({ claimId }) {
+  const [open, setOpen] = useState(false);
+  const [tab, setTab] = useState("explain");
+  const [intent, setIntent] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null);
+  const [sentNote, setSentNote] = useState("");
+  const [error, setError] = useState("");
+
+  async function run(cap, text = "") {
+    setBusy(true);
+    setError("");
+    setSentNote("");
+    try {
+      const d = await api_post(`/claims/${claimId}/copilot`, { capability: cap, text });
+      setResult(d);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function sendDraft() {
+    if (!result?.text) return;
+    setBusy(true);
+    try {
+      await api_post(`/claims/${claimId}/message`, { message: result.text });
+      setSentNote("Sent to the customer's inbox ✓");
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function pickTab(id) {
+    setTab(id);
+    setResult(null);
+    setError("");
+    setSentNote("");
+    if (id === "explain" || id === "next_action") run(id);
+  }
+
+  const needsInput = tab === "draft" || tab === "ask";
+
+  return (
+    <section className="rounded-2xl border border-peach-300 bg-peach-500/5 overflow-hidden">
+      <button
+        onClick={() => setOpen(!open)}
+        className="w-full px-5 py-3 flex items-center gap-2 text-left"
+      >
+        <span className="text-base">✨</span>
+        <span className="font-semibold text-sm flex-1">
+          Copilot <span className="font-normal text-ink-500">— reads the record, drafts the words; you decide</span>
+        </span>
+        <span className="text-xs text-ink-500">{open ? "hide" : "open"}</span>
+      </button>
+
+      {open && (
+        <div className="px-5 pb-4">
+          <div className="flex flex-wrap gap-2">
+            {COPILOT_TABS.map((t) => (
+              <button
+                key={t.id}
+                onClick={() => pickTab(t.id)}
+                title={t.hint}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  tab === t.id
+                    ? "bg-peach-500 text-white"
+                    : "bg-white border border-cream-200 text-ink-700 hover:border-peach-400"
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          {needsInput && (
+            <div className="mt-3 flex gap-2">
+              <input
+                value={intent}
+                onChange={(e) => setIntent(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && intent.trim() && run(tab, intent)}
+                placeholder={
+                  tab === "draft"
+                    ? "What should the message say? e.g. 'photos are blurry, ask for clearer ones'"
+                    : "Ask anything about this claim…"
+                }
+                className="flex-1 rounded-xl border border-cream-200 bg-white px-4 py-2 text-sm outline-none focus:border-peach-500"
+              />
+              <button
+                onClick={() => run(tab, intent)}
+                disabled={busy || !intent.trim()}
+                className="rounded-xl bg-peach-500 text-white px-4 py-2 text-sm font-medium disabled:opacity-40"
+              >
+                {busy ? "…" : tab === "draft" ? "Draft" : "Ask"}
+              </button>
+            </div>
+          )}
+
+          {error && <p className="mt-3 text-sm text-red-600">{error}</p>}
+
+          {result && (
+            <div className="mt-3 rounded-xl bg-white border border-cream-200 p-4">
+              <p className="text-sm whitespace-pre-wrap leading-relaxed">{result.text}</p>
+              <div className="mt-3 flex items-center gap-3 flex-wrap">
+                <span
+                  className="text-[11px] text-ink-500"
+                  title={result.mode === "llm" ? `Phrased by ${result.model}` : "Deterministic engine — no LLM key configured"}
+                >
+                  {result.mode === "llm" ? `✨ ${result.model}` : "⚙️ deterministic"}
+                </span>
+                {result.capability === "draft" && (
+                  <button
+                    onClick={sendDraft}
+                    disabled={busy}
+                    className="ml-auto rounded-xl bg-leaf-500 text-white px-4 py-1.5 text-xs font-semibold disabled:opacity-40"
+                  >
+                    Send to customer
+                  </button>
+                )}
+                {sentNote && <span className="text-xs text-leaf-500 font-medium">{sentNote}</span>}
+              </div>
+            </div>
+          )}
+
+          <p className="mt-2 text-[11px] text-ink-500">
+            Read-only: the copilot can't change the claim. Drafts are sent only when you press Send; decisions only through the decision panel.
+          </p>
+        </div>
+      )}
+    </section>
+  );
+}
 
 const inrDecision = (n) => `₹${(n || 0).toLocaleString("en-IN")}`;
 
@@ -615,6 +757,9 @@ export default function ClaimDetail() {
       )}
 
       <div className="mt-5 grid gap-4">
+        {/* L3 copilot — explain, next step, draft, ask */}
+        <CopilotPanel claimId={claim.claim_id} />
+
         {/* surveyor workspace — where the estimate work now lives */}
         {(claim.status === "SURVEY_PENDING" || claim.status === "DOCS_PENDING") && (
           <SurveyPanel claim={claim} onDone={load} />
