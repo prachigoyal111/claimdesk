@@ -551,12 +551,32 @@ export default function ClaimDetail() {
   const flags = trace.flags || [];
   const integrity = trace.integrity || [];
   const payout = trace.payout || {};
+  const sla = claim.sla;
 
   return (
     <div className="max-w-3xl mx-auto px-5 pb-16">
       <Link to="/" className="inline-block mt-5 text-sm text-ink-500 hover:text-peach-600">
         ← Back to queue
       </Link>
+
+      {/* SLA clock banner */}
+      {sla && sla.level !== "OK" && (
+        <div
+          className={`mt-4 rounded-2xl border px-5 py-3 text-sm ${
+            sla.level === "BREACHED" && sla.owner === "ops"
+              ? "border-red-300 bg-red-50 text-red-600"
+              : "border-amber-300 bg-amber-50 text-amber-700"
+          }`}
+        >
+          {sla.level === "BREACHED" && sla.owner === "ops" ? "⏰ SLA breached — " : sla.owner === "customer" ? "⌛ Waiting on the customer — " : "⏳ Urgent — "}
+          <span className="font-semibold">
+            {sla.remaining_h >= 0
+              ? `${Math.floor(sla.remaining_h)}h ${Math.round((sla.remaining_h % 1) * 60)}m left`
+              : `${Math.floor(-sla.remaining_h)}h ${Math.round((-sla.remaining_h % 1) * 60)}m overdue`}
+          </span>{" "}
+          · {sla.watch}
+        </div>
+      )}
 
       {/* header */}
       <div className="mt-3 flex flex-wrap items-center justify-between gap-3">

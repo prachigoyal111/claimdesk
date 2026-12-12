@@ -52,6 +52,16 @@ function hoursSince(ts) {
   return (Date.now() - new Date(ts + "+05:30").getTime()) / 36e5;
 }
 
+// "3h 12m left" / "4h overdue" for the urgent bar.
+function fmtClock(h) {
+  const abs = Math.abs(h);
+  const label =
+    abs >= 1
+      ? `${Math.floor(abs)}h ${Math.round((abs % 1) * 60)}m`
+      : `${Math.max(1, Math.round(abs * 60))}m`;
+  return h >= 0 ? `${label} left` : `${label} overdue`;
+}
+
 export default function Queue() {
   const [claims, setClaims] = useState([]);
   const [q, setQ] = useState("");
@@ -68,6 +78,14 @@ export default function Queue() {
   }
 
   useEffect(load, []);
+
+  // Urgent attention bar: every non-terminal claim past 80% of its SLA clock.
+  // Breached first (most overdue on top), then approaching (least time left on top).
+  const urgent = useMemo(() => {
+    return claims
+      .filter((c) => c.sla && c.sla.level !== "OK")
+      .sort((a, b) => a.sla.remaining_h - b.sla.remaining_h);
+  }, [claims]);
 
   const filtered = useMemo(() => {
     let rows = claims;
@@ -125,6 +143,49 @@ export default function Queue() {
         </div>
       </div>
 
+      {/* urgent attention bar — claims past 80% of their SLA clock */}
+      {!loading && urgent.length > 0 && (
+        <div className="mt-5 rounded-2xl border border-red-300 bg-red-50/70 overflow-hidden">
+          <div className="px-5 py-3 flex items-center gap-2 border-b border-red-200/70">
+            <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
+            <p className="text-sm font-semibold text-red-600">
+              Urgent attention — SLA clocks running out
+            </p>
+            <span className="text-xs text-red-500">({urgent.length})</span>
+          </div>
+          <ul className="divide-y divide-red-200/60">
+            {urgent.map((c) => (
+              <li key={c.claim_id}>
+                <Link
+                  to={`/claims/${c.claim_id}`}
+                  className="px-5 py-2.5 flex items-center gap-3 hover:bg-red-100/50 transition"
+                >
+                  <span className="text-sm font-semibold text-peach-600">{c.claim_id}</span>
+                  <span className="text-xs text-ink-500">{c.status.replaceAll("_", " ").toLowerCase()}</span>
+                  <span className="text-xs text-ink-500 flex-1 truncate">{c.sla.watch}</span>
+                  <span
+                    className={`text-xs font-semibold whitespace-nowrap ${
+                      c.sla.level === "BREACHED" && c.sla.owner === "ops"
+                        ? "text-red-600"
+                        : "text-amber-600"
+                    }`}
+                  >
+                    {c.sla.level === "BREACHED"
+                      ? c.sla.owner === "ops"
+                        ? "⏰ "
+                        : "⌛ "
+                      : "⏳ "}
+                    {c.sla.owner === "customer" && c.sla.level === "BREACHED"
+                      ? `waiting on customer · ${fmtClock(c.sla.remaining_h)}`
+                      : fmtClock(c.sla.remaining_h)}
+                  </span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* lanes */}
       <div className="mt-5 flex flex-wrap gap-2">
         {LANES.map((l) => (
@@ -175,7 +236,8 @@ export default function Queue() {
             <tbody>
               {filtered.map((c) => {
                 const hrs = hoursSince(c.status_updated_at);
-                const stale = hrs > 48;
+                const breached = c.sla?.level === "BREACHED";
+                const approaching = c.sla?.level === "APPROACHING";
                 return (
                   <tr
                     key={c.claim_id}
@@ -213,7 +275,11 @@ export default function Queue() {
                     </td>
                     <td
                       className={`px-5 py-3 text-right tabular-nums ${
-                        stale ? "text-red-500 font-medium" : "text-ink-500"
+                        breached
+                          ? "text-red-500 font-semibold"
+                          : approaching
+                            ? "text-amber-600 font-medium"
+                            : "text-ink-500"
                       }`}
                     >
                       {hrs < 1 ? "just now" : `${Math.floor(hrs)}h`}

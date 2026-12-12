@@ -426,3 +426,59 @@ def run_sla(claims: list, now: str) -> list:
             if hours > 48:
                 actions.append({"claim_id": c["claim_id"], "action": "SLA_BREACH"})
     return actions
+
+
+# Pre-breach escalation clocks (B5 companion): how long each non-terminal
+# status may sit before it needs urgent attention. limit_h is the promise
+# we made (or the cadence for customer-side waits); APPROACHING starts at
+# 80% of the limit — that's the "urgent attention" bar, before any breach.
+SLA_CLOCKS = {
+    "MANUAL_REVIEW": {"limit_h": 48, "owner": "ops", "watch": "Decision promised within 48 hours"},
+    "SENIOR_REVIEW": {"limit_h": 48, "owner": "ops", "watch": "Decision promised within 48 hours"},
+    "REJECT_RECOMMENDED": {"limit_h": 24, "owner": "ops", "watch": "Senior confirmation expected within 24 hours"},
+    "SURVEY_PENDING": {"limit_h": 48, "owner": "surveyor", "watch": "Surveyor assessment expected within 48 hours"},
+    "CUSTOMER_CONFIRMATION_PENDING": {"limit_h": 72, "owner": "customer", "watch": "Waiting for the customer's confirmation"},
+    "DOCS_PENDING": {"limit_h": 72, "owner": "customer", "watch": "Documents requested — reminder cadence is 72 hours"},
+}
+
+APPROACHING_AT = 0.8
+
+
+def sla_clock(claim: dict, now: str) -> dict | None:
+    """Pre-breach escalation clock. Pure, like run_sla. Returns None for
+    statuses without a clock (terminal / flowing claims).
+    level: OK → APPROACHING (>=80% of the limit, the urgent-attention bar)
+    → BREACHED (past the promise)."""
+    from datetime import datetime
+
+    cfg = SLA_CLOCKS.get(claim.get("status"))
+    if not cfg:
+        return None
+
+    def _dt(s):
+        return datetime.fromisoformat(str(s))
+
+    # DOCS_PENDING's reminder clock restarts on every reminder (mirrors run_sla).
+    if claim.get("status") == "DOCS_PENDING":
+        base = claim.get("last_reminder_at") or claim.get("status_updated_at")
+    else:
+        base = claim.get("status_updated_at")
+    if not base:
+        return None
+
+    elapsed_h = (datetime.fromisoformat(str(now)) - _dt(base)).total_seconds() / 3600
+    remaining_h = cfg["limit_h"] - elapsed_h
+    if remaining_h <= 0:
+        level = "BREACHED"
+    elif elapsed_h >= cfg["limit_h"] * APPROACHING_AT:
+        level = "APPROACHING"
+    else:
+        level = "OK"
+    return {
+        "limit_h": cfg["limit_h"],
+        "elapsed_h": round(elapsed_h, 2),
+        "remaining_h": round(remaining_h, 2),
+        "level": level,
+        "owner": cfg["owner"],
+        "watch": cfg["watch"],
+    }

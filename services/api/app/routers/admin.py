@@ -55,9 +55,38 @@ def run_sla_endpoint(body: dict, db: Session = Depends(get_db)):
                               message="Auto-closed: 3 reminders sent and 15 days passed with no documents",
                               from_status="DOCS_PENDING", to_status="AUTO_CLOSED"))
         elif a["action"] == "SLA_BREACH":
-            db.add(Notification(claim_id=claim.claim_id, created_at=now, to_role="ops_lead",
-                                template="SLA_BREACH", payload={"status": claim.status}))
-            db.add(ClaimEvent(claim_id=claim.claim_id, created_at=now, actor="system", kind="sla_breach",
-                              message=f"SLA breach: {STATUS_INFO.get(claim.status, {}).get('label', claim.status)} for over 48 hours"))
+            # Ops escalation — once, not on every subsequent run of the job.
+            already_ops = (
+                db.query(Notification)
+                .filter(
+                    Notification.claim_id == claim.claim_id,
+                    Notification.template == "SLA_BREACH",
+                    Notification.to_role == "ops_lead",
+                )
+                .first()
+            )
+            if not already_ops:
+                db.add(Notification(claim_id=claim.claim_id, created_at=now, to_role="ops_lead",
+                                    template="SLA_BREACH", payload={"status": claim.status}))
+                db.add(ClaimEvent(claim_id=claim.claim_id, created_at=now, actor="system", kind="sla_breach",
+                                  message=f"SLA breach: {STATUS_INFO.get(claim.status, {}).get('label', claim.status)} for over 48 hours"))
+            # Customer hears it from us first (B4 spirit: honest, never silent) —
+            # a proactive status update, once, even though no decision is made yet.
+            already_customer = (
+                db.query(Notification)
+                .filter(
+                    Notification.claim_id == claim.claim_id,
+                    Notification.template == "SLA_DELAY",
+                    Notification.to_role == "customer",
+                )
+                .first()
+            )
+            if not already_customer:
+                db.add(Notification(
+                    claim_id=claim.claim_id, created_at=now, to_role="customer",
+                    template="SLA_DELAY",
+                    payload={"status": claim.status, "reason": "We promised you an update within 48 hours, and we're a little past that — "
+                                       "your claim is with our senior team right now and it's the next thing on their desk. "
+                                       "Nothing is needed from you; we'll reach out the moment there's a decision."}))
     db.commit()
     return {"actions": actions}

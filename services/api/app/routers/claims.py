@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..models import Claim, ClaimEvent, Garage, Notification, Policy
-from ..rules.engine import CAUSE_EXCLUSIONS, evaluate, has_exclusion, integrity_flags
+from ..rules.engine import CAUSE_EXCLUSIONS, evaluate, has_exclusion, integrity_flags, sla_clock
 from ..rules.suggest import analyze_description
 from ..rules.vocab import ALLOWED_STATUSES, DOC_REQUIREMENTS, STATUS_INFO
 from ..utils import now_ist
@@ -57,6 +57,14 @@ def claim_row(c: Claim, db: Session) -> dict:
         "docs_verified": c.docs_verified or {},
         "doc_uploads": c.doc_uploads or [],
         "policy": policy_dict(policy) if policy else None,
+        "sla": sla_clock(
+            {
+                "status": c.status,
+                "status_updated_at": c.status_updated_at,
+                "last_reminder_at": c.last_reminder_at,
+            },
+            now_ist(),
+        ),
     }
 
 

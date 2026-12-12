@@ -12,6 +12,7 @@ const TEMPLATE_COPY = {
   STATUS_UPDATE: { icon: "🔄", title: "Update on your claim" },
   REJECTED: { icon: "❗", title: "About your claim" },
   REMINDER: { icon: "⏰", title: "Gentle reminder: documents pending" },
+  SLA_DELAY: { icon: "⏳", title: "Running a little late — here's where things stand" },
   AUTO_CLOSED: { icon: "📁", title: "Claim closed automatically" },
   CUSTOM_MESSAGE: { icon: "💬", title: "Message from our team" },
 };
@@ -547,7 +548,10 @@ export default function TrackClaim() {
             <section>
               <h2 className="font-semibold mb-2">Messages from us</h2>
               <div className="space-y-2">
-                {[...claim.notifications].reverse().map((n) => (
+                {[...claim.notifications]
+                  .filter((n) => n.to_role === "customer")
+                  .reverse()
+                  .map((n) => (
                   <NotificationCard key={n.id} n={n} claim={claim} />
                 ))}
               </div>
