@@ -1,0 +1,17 @@
+# python
+venv/
+__pycache__/
+*.pyc
+services/api/venv/
+
+# node
+node_modules/
+dist/
+
+# runtime
+*.db
+claimdesk.db
+
+# env & OS
+.env
+.DS_Store

@@ -1,0 +1,23 @@
+@import "tailwindcss";
+
+@theme {
+  /* ClaimDesk peach palette: soft, calm, not overpowering */
+  --color-cream-50: #fffaf6;
+  --color-cream-100: #fdf3ec;
+  --color-cream-200: #f9e7dc;
+  --color-peach-300: #f5cdb9;
+  --color-peach-400: #eead92;
+  --color-peach-500: #e08b6b;
+  --color-peach-600: #c96f50;
+  --color-ink-900: #3d2c24;
+  --color-ink-700: #6b5548;
+  --color-ink-500: #947d6f;
+  --color-leaf-500: #4e9a6f;
+  --color-amber-soft: #d99a3d;
+}
+
+body {
+  background-color: var(--color-cream-50);
+  color: var(--color-ink-900);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
