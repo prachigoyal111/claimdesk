@@ -19,4 +19,9 @@ export const api = {
   fileClaim: (body) => request("/claims", { method: "POST", body: JSON.stringify(body) }),
   getClaim: (id) => request(`/claims/${encodeURIComponent(id)}`),
   myNotifications: () => request("/notifications"),
+  estimatePreview: (body) => request("/estimate/preview", { method: "POST", body: JSON.stringify(body) }),
+  suggestParts: (body) => request("/estimate/suggest", { method: "POST", body: JSON.stringify(body) }),
+  parseGarageCopy: (body) => request("/estimate/parse-garage-copy", { method: "POST", body: JSON.stringify(body) }),
+  uploadPhotos: (claimId, files) =>
+    request(`/claims/${encodeURIComponent(claimId)}/photos`, { method: "POST", body: JSON.stringify({ files }) }),
 };

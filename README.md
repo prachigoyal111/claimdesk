@@ -31,8 +31,16 @@ Detailed diagram: see README section "Architecture diagram" (Mermaid) — added 
 ## Status
 
 - [x] Level 1: end-to-end flow (customer files → ops queue → ops acts → customer sees update), audit trail, outbox, reset, durability
-- [ ] Level 2: rules R1–R8, payout engine, flags, SLA job (engine module scaffolded, golden tests to come)
+- [x] Level 2: full playbook engine — payout with depreciation/zero-dep/deductible/IDV cap, B2 flags, triage R1–R8 (first match wins), NCB advisory, notifications outbox, SLA job (S1–S3, scheduled + on-demand), API contract — **golden-checked: all 7 practice claims + SLA actions match `practice_expected.json`** (run `services/api/venv/bin/python scripts/check_practice.py`)
 - [ ] Level 3: agent (planned: ops reviewer copilot, only after PO go-ahead)
+
+## Customer tools (all served by the same pure engine as triage)
+
+- **Live payout preview** — `POST /api/estimate/preview`: line-by-line depreciation while the form is filled, plus NCB trade-off warning before filing.
+- **Description → suggested parts** — `POST /api/estimate/suggest`: deterministic parts catalog ("rear bumper cracked" → Rear bumper ₹7,000), editable chips.
+- **Itemised garage copy parsing** — `POST /api/estimate/parse-garage-copy`: paste or upload .csv/.txt, lines auto-typed (item/part/amount).
+- **Incident photos** — base64 JSON upload, reviewer gallery in ops with review audit. CV analysis is a declared stretch (provided models are text-only).
+- **Estimate integrity checks** — duplicate lines, labour-heavy estimates, job-card/admin charges, part-type mismatch, line > IDV → ops warnings; a human decides, never the engine.
 
 ## API
 

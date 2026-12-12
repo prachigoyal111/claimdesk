@@ -6,10 +6,54 @@ const TEMPLATE_COPY = {
   ACK: { icon: "📨", title: "We've received your claim" },
   DOCS_MISSING: { icon: "📎", title: "Documents still needed" },
   APPROVED: { icon: "🎉", title: "Your claim is approved" },
+  SETTLED: { icon: "🤝", title: "Claim settled" },
   NCB_ADVISORY: { icon: "🤔", title: "A decision for you to make" },
+  STATUS_UPDATE: { icon: "🔄", title: "Update on your claim" },
+  REJECTED: { icon: "❗", title: "About your claim" },
   REMINDER: { icon: "⏰", title: "Gentle reminder: documents pending" },
   AUTO_CLOSED: { icon: "📁", title: "Claim closed automatically" },
+  CUSTOM_MESSAGE: { icon: "💬", title: "Message from our team" },
 };
+
+const inr = (n) => `₹${(n || 0).toLocaleString("en-IN")}`;
+
+function NotificationCard({ n }) {
+  const copy = TEMPLATE_COPY[n.template] || { icon: "✉️", title: n.template };
+  const p = n.payload || {};
+  return (
+    <div className="rounded-2xl bg-white border border-cream-200 px-5 py-4 flex gap-3 items-start">
+      <span className="text-lg">{copy.icon}</span>
+      <div className="flex-1">
+        <p className="font-medium text-sm">{copy.title}</p>
+        <p className="text-xs text-ink-500 mt-0.5">{n.created_at.replace("T", " · ")} IST</p>
+
+        {n.template === "DOCS_MISSING" && p.missing_documents?.length > 0 && (
+          <ul className="mt-1.5 space-y-0.5 text-sm text-ink-700">
+            {p.missing_documents.map((d) => (
+              <li key={d}>📎 {d.replaceAll("_", " ").toLowerCase()}</li>
+            ))}
+          </ul>
+        )}
+        {n.template === "APPROVED" && p.amount_inr != null && (
+          <p className="mt-1 text-sm text-leaf-500 font-semibold">Payout: {inr(p.amount_inr)}</p>
+        )}
+        {n.template === "SETTLED" && p.amount_inr != null && (
+          <p className="mt-1 text-sm text-leaf-500 font-semibold">Paid: {inr(p.amount_inr)}</p>
+        )}
+        {n.template === "NCB_ADVISORY" && p.estimated_payable_inr != null && p.ncb_at_stake_inr != null && (
+          <p className="mt-1 text-sm text-ink-700">
+            Claiming pays {inr(p.estimated_payable_inr)}, but you'd lose {inr(p.ncb_at_stake_inr)} of
+            your no-claim bonus at renewal. You decide — contact us to proceed or withdraw.
+          </p>
+        )}
+        {p.reason && <p className="mt-1.5 text-sm text-ink-700">"{p.reason}"</p>}
+        {n.template === "CUSTOM_MESSAGE" && p.message && (
+          <p className="mt-1 text-sm text-ink-700">{p.message}</p>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function Timeline({ events }) {
   const relevant = events.filter(
@@ -33,6 +77,56 @@ function Timeline({ events }) {
         </li>
       ))}
     </ol>
+  );
+}
+
+function PhotoUpload({ claimId, onDone }) {
+  const [files, setFiles] = useState([]);
+  const [busy, setBusy] = useState(false);
+
+  async function upload() {
+    setBusy(true);
+    try {
+      const payload = await Promise.all(
+        files.map(
+          (p) =>
+            new Promise((resolve) => {
+              const r = new FileReader();
+              r.onload = () => resolve({ name: p.name, data_base64: r.result });
+              r.readAsDataURL(p);
+            })
+        )
+      );
+      await api.uploadPhotos(claimId, payload);
+      setFiles([]);
+      onDone();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="rounded-2xl bg-white border border-cream-200 p-5">
+      <p className="text-sm text-ink-700">
+        A photo of the damage helps the reviewer understand what happened — and speeds up the decision.
+      </p>
+      <input
+        type="file"
+        accept="image/*"
+        multiple
+        onChange={(e) => setFiles(Array.from(e.target.files || []).slice(0, 6))}
+        className="mt-3 text-sm file:mr-3 file:rounded-xl file:border-0 file:bg-cream-100 file:px-4 file:py-2.5 file:text-sm file:font-medium file:text-peach-600"
+      />
+      {files.length > 0 && (
+        <button
+          onClick={upload}
+          disabled={busy}
+          className="mt-3 block rounded-xl bg-peach-500 hover:bg-peach-600 transition text-white text-sm font-medium px-5 py-2.5 disabled:opacity-60"
+        >
+          {busy ? "Uploading…" : `Upload ${files.length} photo${files.length > 1 ? "s" : ""}`}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -140,32 +234,31 @@ export default function TrackClaim() {
             <section>
               <h2 className="font-semibold mb-2">Messages from us</h2>
               <div className="space-y-2">
-                {[...claim.notifications].reverse().map((n) => {
-                  const copy = TEMPLATE_COPY[n.template] || { icon: "✉️", title: n.template };
-                  return (
-                    <div
-                      key={n.id}
-                      className="rounded-2xl bg-white border border-cream-200 px-5 py-4 flex gap-3 items-start"
-                    >
-                      <span className="text-lg">{copy.icon}</span>
-                      <div>
-                        <p className="font-medium text-sm">{copy.title}</p>
-                        <p className="text-xs text-ink-500 mt-0.5">
-                          {n.created_at.replace("T", " · ")} IST
-                        </p>
-                        {n.template === "DOCS_MISSING" &&
-                          n.payload?.missing_documents?.length > 0 && (
-                            <p className="text-sm text-ink-700 mt-1">
-                              Needed: {n.payload.missing_documents.join(", ")}
-                            </p>
-                          )}
-                      </div>
-                    </div>
-                  );
-                })}
+                {[...claim.notifications].reverse().map((n) => (
+                  <NotificationCard key={n.id} n={n} />
+                ))}
               </div>
             </section>
           )}
+
+          {/* photos */}
+          <section>
+            <h2 className="font-semibold mb-2">Incident photos</h2>
+            {claim.photos?.length > 0 ? (
+              <div className="grid grid-cols-3 gap-2">
+                {claim.photos.map((p, i) => (
+                  <img
+                    key={i}
+                    src={p.file}
+                    alt={p.name || "Incident photo"}
+                    className="rounded-xl border border-cream-200 object-cover aspect-square w-full"
+                  />
+                ))}
+              </div>
+            ) : (
+              <PhotoUpload claimId={claim.claim_id} onDone={load} />
+            )}
+          </section>
 
           {/* timeline */}
           <section>

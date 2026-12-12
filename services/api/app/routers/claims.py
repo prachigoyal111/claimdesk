@@ -1,3 +1,5 @@
+from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -5,16 +7,18 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..models import Claim, ClaimEvent, Notification, Policy, Garage
-from ..rules.engine import triage
-from ..rules.vocab import ALLOWED_STATUSES, STATUS_INFO
+from ..models import Claim, ClaimEvent, Garage, Notification, Policy
+from ..rules.engine import evaluate, integrity_flags
+from ..rules.vocab import ALLOWED_STATUSES, DOC_REQUIREMENTS, STATUS_INFO
 from ..utils import now_ist
 from .lookups import policy_dict
 
 router = APIRouter(prefix="/api", tags=["claims"])
 
+UPLOADS = Path(__file__).resolve().parents[3] / "uploads"
 
-# ---------- serialization helpers ----------
+
+# ---------- serialization ----------
 
 
 def claim_row(c: Claim, db: Session) -> dict:
@@ -48,6 +52,7 @@ def claim_row(c: Claim, db: Session) -> dict:
         "estimated_payable_inr": c.estimated_payable_inr,
         "approved_amount_inr": c.approved_amount_inr,
         "engine_trace": c.engine_trace,
+        "photos": c.photos or [],
         "policy": policy_dict(policy) if policy else None,
     }
 
@@ -61,17 +66,7 @@ def _next_claim_id(db: Session) -> str:
     return f"CL-{max(nums + [200]) + 1:04d}"
 
 
-def _event(
-    db: Session,
-    claim_id: str,
-    actor: str,
-    kind: str,
-    message: str,
-    from_status: Optional[str] = None,
-    to_status: Optional[str] = None,
-    detail: Optional[dict] = None,
-    created_at: Optional[str] = None,
-):
+def _event(db, claim_id, actor, kind, message, from_status=None, to_status=None, detail=None, created_at=None):
     db.add(
         ClaimEvent(
             claim_id=claim_id,
@@ -86,27 +81,64 @@ def _event(
     )
 
 
-def _notify(db: Session, claim_id: str, template: str, payload: Optional[dict] = None):
+def _notify(db, claim_id, template, payload=None, to_role="customer"):
     db.add(
         Notification(
             claim_id=claim_id,
             created_at=now_ist(),
-            to_role="customer",
+            to_role=to_role,
             template=template,
             payload=payload,
         )
     )
 
 
-# ---------- endpoints ----------
+def claim_events(db, claim_id):
+    events = (
+        db.query(ClaimEvent)
+        .filter(ClaimEvent.claim_id == claim_id)
+        .order_by(ClaimEvent.created_at.asc(), ClaimEvent.id.asc())
+        .all()
+    )
+    return [
+        {
+            "id": e.id,
+            "created_at": e.created_at,
+            "actor": e.actor,
+            "kind": e.kind,
+            "from_status": e.from_status,
+            "to_status": e.to_status,
+            "message": e.message,
+            "detail": e.detail,
+        }
+        for e in events
+    ]
+
+
+def claim_notifications(db, claim_id):
+    notifications = (
+        db.query(Notification)
+        .filter(Notification.claim_id == claim_id)
+        .order_by(Notification.created_at.asc(), Notification.id.asc())
+        .all()
+    )
+    return [
+        {
+            "id": n.id,
+            "created_at": n.created_at,
+            "to_role": n.to_role,
+            "template": n.template,
+            "payload": n.payload,
+        }
+        for n in notifications
+    ]
+
+
+# ---------- queue & detail ----------
 
 
 @router.get("/claims")
-def list_claims(
-    status: Optional[str] = None,
-    q: Optional[str] = None,
-    db: Session = Depends(get_db),
-):
+def list_claims(status: Optional[str] = None, q: Optional[str] = None, db: Session = Depends(get_db)):
     query = db.query(Claim)
     if status:
         query = query.filter(Claim.status == status)
@@ -131,48 +163,18 @@ def get_claim(claim_id: str, db: Session = Depends(get_db)):
     claim = db.query(Claim).filter(Claim.claim_id == claim_id).first()
     if not claim:
         raise HTTPException(status_code=404, detail="Claim not found.")
-    events = (
-        db.query(ClaimEvent)
-        .filter(ClaimEvent.claim_id == claim_id)
-        .order_by(ClaimEvent.created_at.asc(), ClaimEvent.id.asc())
-        .all()
-    )
-    notifications = (
-        db.query(Notification)
-        .filter(Notification.claim_id == claim_id)
-        .order_by(Notification.created_at.asc(), Notification.id.asc())
-        .all()
-    )
     row = claim_row(claim, db)
-    row["events"] = [
-        {
-            "id": e.id,
-            "created_at": e.created_at,
-            "actor": e.actor,
-            "kind": e.kind,
-            "from_status": e.from_status,
-            "to_status": e.to_status,
-            "message": e.message,
-            "detail": e.detail,
-        }
-        for e in events
-    ]
-    row["notifications"] = [
-        {
-            "id": n.id,
-            "created_at": n.created_at,
-            "to_role": n.to_role,
-            "template": n.template,
-            "payload": n.payload,
-        }
-        for n in notifications
-    ]
+    row["events"] = claim_events(db, claim_id)
+    row["notifications"] = claim_notifications(db, claim_id)
     return row
+
+
+# ---------- filing ----------
 
 
 @router.post("/claims")
 def file_claim(body: dict, db: Session = Depends(get_db)):
-    """File a claim. Body shape matches practice_claims.json entries."""
+    """File a claim. Body shape matches practice_claims.json entries (contract endpoint)."""
     policy_no = (body.get("policy_no") or "").strip().upper()
     if not policy_no:
         raise HTTPException(status_code=422, detail="Policy number is required.")
@@ -209,12 +211,18 @@ def file_claim(body: dict, db: Session = Depends(get_db)):
         "documents_submitted": body.get("documents_submitted", []),
         "estimate": body.get("estimate", []),
     }
-    result = triage(
+
+    prior = [
+        {"status": c.status, "incident_date": c.incident_date, "policy_no": c.policy_no}
+        for c in db.query(Claim).filter(Claim.policy_no == policy_no).all()
+    ]
+    result = evaluate(
         claim_input,
         policy_dict(policy),
         {"garage_id": garage.garage_id, "name": garage.name, "network": garage.network},
-        [],
+        prior,
     )
+    integrity = integrity_flags(claim_input, policy_dict(policy))
 
     claim = Claim(
         claim_id=claim_id,
@@ -231,31 +239,27 @@ def file_claim(body: dict, db: Session = Depends(get_db)):
         status_updated_at=reported_at,
         estimated_payable_inr=result["estimated_payable_inr"],
         missing_documents=result["missing_documents"],
-        engine_trace={"engine": result["trace"]},
+        engine_trace={
+            "engine": result["trace"],
+            "flags": result["flags"],
+            "payout": result["payout_info"],
+            "ncb_at_stake_inr": result["ncb_at_stake_inr"],
+            "integrity": integrity,
+        },
+        photos=[],
     )
     db.add(claim)
 
-    _event(
-        db,
-        claim_id,
-        actor="customer",
-        kind="filed",
-        message="Claim filed",
-        to_status=result["status"],
-        created_at=reported_at,
-    )
-    _event(
-        db,
-        claim_id,
-        actor="engine",
-        kind="status_change",
-        message=result["trace"][-1]["reason"],
-        from_status=None,
-        to_status=result["status"],
-        created_at=reported_at,
-    )
+    _event(db, claim_id, actor="customer", kind="filed", message="Claim filed",
+           to_status=result["status"], created_at=reported_at)
+    _event(db, claim_id, actor="engine", kind="status_change",
+           message=result["trace"][-1]["reason"], to_status=result["status"], created_at=reported_at)
 
-    payload = {"missing_documents": result["missing_documents"]}
+    payload = {
+        "missing_documents": result["missing_documents"],
+        "estimated_payable_inr": result["estimated_payable_inr"],
+        "ncb_at_stake_inr": result["ncb_at_stake_inr"],
+    }
     for template in result["notifications"]:
         _notify(db, claim_id, template, payload)
 
@@ -270,9 +274,35 @@ def file_claim(body: dict, db: Session = Depends(get_db)):
     }
 
 
+# ---------- ops actions ----------
+
+
 class StatusUpdate(BaseModel):
     status: str
-    note: Optional[str] = None
+    note: str = ""
+
+
+def _customer_notification_for_status(db, claim, new_status, reason):
+    """Every ops decision reaches the customer, in words, with the reason.
+    REJECT_RECOMMENDED stays silent (B4): a human must confirm first — that's
+    the REJECTED transition below."""
+    if new_status == "REJECT_RECOMMENDED":
+        return  # human confirmation pending — no automatic message
+    if new_status == "REJECTED":
+        _notify(db, claim.claim_id, "REJECTED", {"reason": reason})
+    elif new_status in ("APPROVED", "FAST_TRACK_APPROVED"):
+        amount = claim.approved_amount_inr or claim.estimated_payable_inr
+        _notify(db, claim.claim_id, "APPROVED", {"amount_inr": amount, "reason": reason})
+    elif new_status == "SETTLED":
+        amount = claim.approved_amount_inr or claim.estimated_payable_inr
+        _notify(db, claim.claim_id, "SETTLED", {"amount_inr": amount, "reason": reason})
+    elif new_status == "DOCS_PENDING":
+        _notify(db, claim.claim_id, "DOCS_MISSING", {"missing_documents": claim.missing_documents})
+    elif new_status == "AUTO_CLOSED":
+        _notify(db, claim.claim_id, "AUTO_CLOSED")
+    else:
+        label = STATUS_INFO.get(new_status, {}).get("label", new_status)
+        _notify(db, claim.claim_id, "STATUS_UPDATE", {"status": new_status, "label": label, "reason": reason})
 
 
 @router.patch("/claims/{claim_id}/status")
@@ -284,16 +314,21 @@ def update_status(claim_id: str, body: StatusUpdate, db: Session = Depends(get_d
         raise HTTPException(status_code=422, detail=f"Unknown status {body.status}.")
     if body.status == claim.status:
         raise HTTPException(status_code=422, detail="Claim is already in that status.")
+    if not body.note.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="Add a short reason — the customer will see it, and it goes into the audit trail.",
+        )
 
     from_status = claim.status
     claim.status = body.status
     claim.status_updated_at = now_ist()
-    message = body.note.strip() if body.note and body.note.strip() else f"Status changed to {body.status}"
-    _event(db, claim_id, actor="ops", kind="status_change", message=message,
+    reason = body.note.strip()
+    _event(db, claim_id, actor="ops", kind="status_change", message=reason,
            from_status=from_status, to_status=body.status)
-
+    _customer_notification_for_status(db, claim, body.status, reason)
     db.commit()
-    return claim_row(claim, db)
+    return get_claim(claim_id, db)
 
 
 class NoteAdd(BaseModel):
@@ -309,21 +344,36 @@ def add_note(claim_id: str, body: NoteAdd, db: Session = Depends(get_db)):
         raise HTTPException(status_code=422, detail="Note cannot be empty.")
     _event(db, claim_id, actor="ops", kind="note", message=body.note.strip())
     db.commit()
-    return claim_row(claim, db)
+    return get_claim(claim_id, db)
+
+
+class MessageBody(BaseModel):
+    message: str
+
+
+@router.post("/claims/{claim_id}/message")
+def message_customer(claim_id: str, body: MessageBody, db: Session = Depends(get_db)):
+    """Ops → customer free-form message, delivered to the customer's inbox."""
+    claim = db.query(Claim).filter(Claim.claim_id == claim_id).first()
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found.")
+    if not body.message.strip():
+        raise HTTPException(status_code=422, detail="Message cannot be empty.")
+    _notify(db, claim_id, "CUSTOM_MESSAGE", {"message": body.message.strip()})
+    _event(db, claim_id, actor="ops", kind="note", message=f"Message to customer: {body.message.strip()}")
+    db.commit()
+    return get_claim(claim_id, db)
 
 
 @router.post("/claims/{claim_id}/docs-received")
 def docs_received(claim_id: str, db: Session = Depends(get_db)):
-    """Ops confirms the missing documents arrived → move out of DOCS_PENDING."""
     claim = db.query(Claim).filter(Claim.claim_id == claim_id).first()
     if not claim:
         raise HTTPException(status_code=404, detail="Claim not found.")
     if claim.status != "DOCS_PENDING":
         raise HTTPException(status_code=422, detail="Claim is not waiting for documents.")
 
-    claim.documents_submitted = sorted(
-        set(claim.documents_submitted) | set(claim.missing_documents)
-    )
+    claim.documents_submitted = sorted(set(claim.documents_submitted) | set(claim.missing_documents))
     claim.missing_documents = []
     from_status = claim.status
     claim.status = "MANUAL_REVIEW"
@@ -331,24 +381,64 @@ def docs_received(claim_id: str, db: Session = Depends(get_db)):
     _event(db, claim_id, actor="ops", kind="docs_received",
            message="Documents received — moved to review",
            from_status=from_status, to_status="MANUAL_REVIEW")
+    _notify(db, claim_id, "STATUS_UPDATE", {
+        "status": "MANUAL_REVIEW",
+        "label": STATUS_INFO["MANUAL_REVIEW"]["label"],
+        "reason": "Thanks — we've got your documents and the review has started.",
+    })
     db.commit()
-    return claim_row(claim, db)
+    return get_claim(claim_id, db)
 
 
-@router.get("/notifications")
-def list_notifications(claim_id: Optional[str] = None, db: Session = Depends(get_db)):
-    query = db.query(Notification)
-    if claim_id:
-        query = query.filter(Notification.claim_id == claim_id)
-    notifications = query.order_by(Notification.created_at.desc(), Notification.id.desc()).limit(100).all()
-    return [
-        {
-            "id": n.id,
-            "claim_id": n.claim_id,
-            "created_at": n.created_at,
-            "to_role": n.to_role,
-            "template": n.template,
-            "payload": n.payload,
-        }
-        for n in notifications
-    ]
+# ---------- photos ----------
+
+
+class PhotoUpload(BaseModel):
+    files: list[dict]  # [{name, data_base64}]
+
+
+@router.post("/claims/{claim_id}/photos")
+def upload_photos(claim_id: str, body: PhotoUpload, db: Session = Depends(get_db)):
+    claim = db.query(Claim).filter(Claim.claim_id == claim_id).first()
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found.")
+    if not body.files:
+        raise HTTPException(status_code=422, detail="Pick at least one photo.")
+
+    import base64
+
+    dest = UPLOADS / claim_id
+    dest.mkdir(parents=True, exist_ok=True)
+    saved = []
+    updated = list(claim.photos or [])
+    for f in body.files:
+        raw = f.get("data_base64") or ""
+        if "," in raw:  # strip data URL prefix
+            raw = raw.split(",", 1)[1]
+        try:
+            data = base64.b64decode(raw)
+        except Exception:
+            raise HTTPException(status_code=422, detail=f"Couldn't read {f.get('name', 'a photo')}.")
+        suffix = Path(f.get("name") or "photo.jpg").suffix or ".jpg"
+        name = f"{datetime.now().strftime('%H%M%S%f')}_{len(updated)}{suffix}"
+        (dest / name).write_bytes(data)
+        entry = {"file": f"/api/uploads/{claim_id}/{name}", "name": f.get("name"), "uploaded_at": now_ist()}
+        saved.append(entry)
+        updated.append(entry)
+    claim.photos = updated
+
+    _event(db, claim_id, actor="customer", kind="note",
+           message=f"{len(saved)} incident photo{'s' if len(saved) != 1 else ''} uploaded")
+    db.commit()
+    return get_claim(claim_id, db)
+
+
+@router.post("/claims/{claim_id}/photos-reviewed")
+def photos_reviewed(claim_id: str, db: Session = Depends(get_db)):
+    """Reviewer confirms they looked at the photos (audit, not CV)."""
+    claim = db.query(Claim).filter(Claim.claim_id == claim_id).first()
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found.")
+    _event(db, claim_id, actor="ops", kind="note", message="Incident photos reviewed")
+    db.commit()
+    return get_claim(claim_id, db)

@@ -55,6 +55,7 @@ class Claim(Base):
     approved_amount_inr: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     missing_documents: Mapped[List] = mapped_column(JSON, default=list)
     engine_trace: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    photos: Mapped[List] = mapped_column(JSON, default=list)
 
 
 class ClaimEvent(Base):
