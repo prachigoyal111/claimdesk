@@ -571,10 +571,19 @@ export default function ClaimDetail() {
           <span className="rounded-full bg-peach-500/10 text-peach-600 px-3 py-1.5 text-sm font-semibold">
             {claim.status.replaceAll("_", " ")}
           </span>
-          {claim.estimated_payable_inr != null && (
+          {claim.approved_amount_inr != null ? (
             <p className="mt-1 text-sm text-ink-700">
-              Engine payout: <span className="font-bold">{inr(claim.estimated_payable_inr)}</span>
+              Approved payout: <span className="font-bold text-leaf-500">{inr(claim.approved_amount_inr)}</span>
+              {claim.estimated_payable_inr != null && claim.approved_amount_inr !== claim.estimated_payable_inr && (
+                <span className="text-ink-500"> (engine estimated {inr(claim.estimated_payable_inr)})</span>
+              )}
             </p>
+          ) : (
+            claim.estimated_payable_inr != null && (
+              <p className="mt-1 text-sm text-ink-700">
+                Engine payout: <span className="font-bold">{inr(claim.estimated_payable_inr)}</span>
+              </p>
+            )
           )}
         </div>
       </div>

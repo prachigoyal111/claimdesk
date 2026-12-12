@@ -135,12 +135,26 @@ const TERMINAL = ["APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"];
 function PayoutBreakdown({ claim }) {
   const payout = claim.engine_trace?.payout;
   if (!payout?.lines?.length || claim.estimated_payable_inr == null) return null;
+  const approved = claim.approved_amount_inr;
+  const showApproved = approved != null && ["APPROVED", "SETTLED"].includes(claim.status);
   return (
     <section className="rounded-2xl bg-white border-2 border-peach-300 p-5">
       <div className="flex items-baseline justify-between">
-        <h2 className="font-semibold text-sm">Your estimated payout, in detail</h2>
-        <p className="text-2xl font-bold text-leaf-500">{inr(claim.estimated_payable_inr)}</p>
+        <h2 className="font-semibold text-sm">
+          {showApproved ? "Your approved payout" : "Your estimated payout, in detail"}
+        </h2>
+        <p className={`text-2xl font-bold ${showApproved ? "text-leaf-500" : "text-leaf-500"}`}>
+          {inr(showApproved ? approved : claim.estimated_payable_inr)}
+        </p>
       </div>
+      {showApproved && (
+        <p className="mt-1 text-xs text-ink-700">
+          Approved by the claims desk{claim.approved_amount_inr !== claim.estimated_payable_inr
+            ? ` — adjusted from the ₹${claim.estimated_payable_inr.toLocaleString("en-IN")} estimate based on the itemised assessment`
+            : " — matches the estimate"}
+          . The estimate breakdown below shows how it was calculated.
+        </p>
+      )}
       <div className="mt-3 space-y-1.5 text-sm text-ink-700">
         {payout.lines.map((l, i) => (
           <div key={i} className="flex justify-between">
@@ -488,9 +502,9 @@ export default function TrackClaim() {
             )}
             {claim.estimated_payable_inr != null && (
               <p className="mt-4 text-sm">
-                Estimated payout:{" "}
+                {claim.approved_amount_inr != null ? "Approved payout: " : "Estimated payout: "}
                 <span className="font-bold text-leaf-500">
-                  ₹{claim.estimated_payable_inr.toLocaleString("en-IN")}
+                  {inr(claim.approved_amount_inr ?? claim.estimated_payable_inr)}
                 </span>
               </p>
             )}
