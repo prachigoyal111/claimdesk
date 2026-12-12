@@ -638,6 +638,62 @@ def upload_photos(claim_id: str, body: PhotoUpload, db: Session = Depends(get_db
 
     _event(db, claim_id, actor="customer", kind="note",
            message=f"{len(saved)} incident photo{'s' if len(saved) != 1 else ''} uploaded")
+
+    # Incident photos ARE the PHOTOS document — mark it submitted and re-route
+    # so DOCS_PENDING clears as soon as the customer's uploads are complete.
+    if "PHOTOS" not in (claim.documents_submitted or []):
+        claim.documents_submitted = sorted(set(claim.documents_submitted or []) | {"PHOTOS"})
+        (claim.doc_uploads or []).append({
+            "doc_type": "PHOTOS",
+            "name": f"{len(saved)} photo(s)",
+            "fields": {"count": len(saved)},
+            "status": "verified",
+            "note": f"{len(saved)} incident photo(s) uploaded by the customer.",
+            "file": None,
+        })
+        claim.doc_uploads = list(claim.doc_uploads)
+    if claim.status == "DOCS_PENDING":
+        policy = db.query(Policy).filter(Policy.policy_no == claim.policy_no).first()
+        garage = db.query(Garage).filter(Garage.garage_id == claim.garage_id).first()
+        prior = [
+            {"status": c.status, "incident_date": c.incident_date, "policy_no": c.policy_no}
+            for c in db.query(Claim).filter(Claim.policy_no == claim.policy_no).all()
+            if c.claim_id != claim.claim_id
+        ]
+        result = route_claim(
+            {
+                "claim_id": claim.claim_id,
+                "policy_no": claim.policy_no,
+                "claim_type": claim.claim_type,
+                "incident_date": claim.incident_date,
+                "reported_at": claim.reported_at,
+                "garage_id": claim.garage_id,
+                "declarations": claim.declarations or {},
+                "documents_submitted": claim.documents_submitted,
+                "estimate": claim.estimate or [],
+            },
+            policy_dict(policy),
+            {"garage_id": garage.garage_id, "name": garage.name, "network": garage.network} if garage else {},
+            prior,
+        )
+        if result["status"] != claim.status:
+            from_status = claim.status
+            claim.status = result["status"]
+            claim.status_updated_at = now_ist()
+            claim.estimated_payable_inr = result["estimated_payable_inr"]
+            claim.missing_documents = result["missing_documents"]
+            trace = dict(claim.engine_trace or {})
+            trace.update({"engine": result["trace"], "flags": result["flags"],
+                          "payout": result.get("payout_info"),
+                          "ncb_at_stake_inr": result.get("ncb_at_stake_inr"),
+                          "integrity": result.get("integrity", [])})
+            claim.engine_trace = trace
+            _event(db, claim_id, actor="engine", kind="status_change",
+                   message=result["trace"][-1]["reason"],
+                   from_status=from_status, to_status=result["status"])
+            for template in _new_notifications(db, claim_id, result["notifications"]):
+                _notify(db, claim_id, template, {"missing_documents": result["missing_documents"]})
+
     db.commit()
     return get_claim(claim_id, db)
 
@@ -789,11 +845,12 @@ def upload_documents(claim_id: str, body: DocsUpload, db: Session = Depends(get_
     )
 
     from_status = claim.status
-    if result["status"] != from_status or licence_rejected:
+    # Always apply the routing outcome: docs may clear part of the missing list
+    # even when the status stays DOCS_PENDING.
+    if result["status"] != from_status:
         claim.status = result["status"]
         claim.status_updated_at = now_ist()
         claim.estimated_payable_inr = result["estimated_payable_inr"]
-        claim.missing_documents = result["missing_documents"]
         trace = dict(claim.engine_trace or {})
         trace.update(
             {
@@ -808,6 +865,9 @@ def upload_documents(claim_id: str, body: DocsUpload, db: Session = Depends(get_
         _event(db, claim_id, actor="engine", kind="status_change",
                message=result["trace"][-1]["reason"],
                from_status=from_status, to_status=result["status"])
+    claim.estimated_payable_inr = result["estimated_payable_inr"]
+    claim.missing_documents = result["missing_documents"]
+    if result["status"] != from_status:
         payload = {
             "missing_documents": result["missing_documents"],
             "estimated_payable_inr": result["estimated_payable_inr"],
@@ -820,6 +880,65 @@ def upload_documents(claim_id: str, body: DocsUpload, db: Session = Depends(get_
         if entry["status"] == "rejected":
             _event(db, claim_id, actor="system", kind="note",
                    message=f"{entry['doc_type'].replace('_', ' ')} failed verification: {entry['note']}")
+    db.commit()
+    return get_claim(claim_id, db)
+
+
+# ---------- ops decision: approve with amount / reject ----------
+
+
+class DecisionBody(BaseModel):
+    decision: str  # approve | reject
+    amount: Optional[int] = None  # approved payout (approve only)
+    note: str
+
+
+@router.post("/claims/{claim_id}/decision")
+def decide_claim(claim_id: str, body: DecisionBody, db: Session = Depends(get_db)):
+    """The human decision at the end of a review: approve a specific payout
+    (based on the surveyor's itemised copy — editable down or up) or reject.
+    This is the ONLY path that moves a reviewed claim to APPROVED/REJECTED,
+    and the amount + reason go to the customer verbatim."""
+    claim = db.query(Claim).filter(Claim.claim_id == claim_id).first()
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found.")
+    if body.decision not in ("approve", "reject"):
+        raise HTTPException(status_code=422, detail="Decision must be approve or reject.")
+    if claim.status in TERMINAL_STATUSES:
+        raise HTTPException(status_code=422, detail="This claim is already closed.")
+    if not body.note.strip():
+        raise HTTPException(status_code=422,
+                            detail="Add a reason — the customer will see it word for word.")
+    if body.decision == "approve" and claim.status not in (
+        "MANUAL_REVIEW", "SENIOR_REVIEW", "FAST_TRACK_APPROVED",
+        "CUSTOMER_CONFIRMATION_PENDING", "REJECT_RECOMMENDED",
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Claim is {claim.status} — complete the survey before approving a payout.",
+        )
+
+    from_status = claim.status
+    reason = body.note.strip()
+    if body.decision == "approve":
+        amount = int(body.amount) if body.amount is not None else (claim.estimated_payable_inr or 0)
+        if amount <= 0:
+            raise HTTPException(status_code=422,
+                                detail="Enter the approved payout amount (from the itemised copy).")
+        claim.status = "APPROVED"
+        claim.approved_amount_inr = amount
+        _event(db, claim_id, actor="ops", kind="status_change",
+               message=f"Approved ₹{amount:,} — {reason}",
+               from_status=from_status, to_status="APPROVED")
+        _notify(db, claim_id, "APPROVED", {"amount_inr": amount, "reason": reason})
+    else:
+        claim.status = "REJECTED"
+        _event(db, claim_id, actor="ops", kind="status_change",
+               message=f"Rejected — {reason}",
+               from_status=from_status, to_status="REJECTED")
+        _notify(db, claim_id, "REJECTED", {"reason": reason})
+
+    claim.status_updated_at = now_ist()
     db.commit()
     return get_claim(claim_id, db)
 

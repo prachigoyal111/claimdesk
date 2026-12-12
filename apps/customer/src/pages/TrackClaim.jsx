@@ -260,6 +260,137 @@ function ChatWindow({ claim, onSent }) {
   );
 }
 
+function DocUploadPanel({ claim, onDone }) {
+  const [inputs, setInputs] = useState(() => {
+    const init = {};
+    for (const d of claim.missing_documents || []) {
+      if (d === "REPAIR_ESTIMATE") continue;
+      if (d === "RC") init[d] = { file: null, fields: { reg_no: claim.policy?.vehicle?.reg_no || "", owner_name: claim.policy?.holder_first_name || "" } };
+      else if (d === "DRIVING_LICENCE") init[d] = { file: null, fields: { licence_no: "", holder_name: claim.policy?.holder_first_name || "", expiry_date: "" } };
+      else if (d === "FIR") init[d] = { file: null, fields: { fir_no: "" } };
+      else if (d === "BOTH_KEYS") init[d] = { file: null, fields: { confirmed: false } };
+      else init[d] = { file: null, fields: {} };
+    }
+    return init;
+  });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const docLabels = {
+    RC: "Registration certificate (RC)",
+    DRIVING_LICENCE: "Driving licence",
+    FIR: "FIR copy",
+    BOTH_KEYS: "Both car keys",
+    PHOTOS: "Photos of the damage",
+  };
+
+  function field(doc, key, value) {
+    setInputs((p) => ({ ...p, [doc]: { ...p[doc], fields: { ...p[doc].fields, [key]: value } } }));
+  }
+  function file(doc, f) {
+    setInputs((p) => ({ ...p, [doc]: { ...p[doc], file: f } }));
+  }
+  function ready(doc) {
+    const i = inputs[doc];
+    if (!i) return false;
+    if (doc === "DRIVING_LICENCE") return Boolean(i.fields.licence_no?.trim() && i.fields.expiry_date);
+    if (doc === "FIR") return Boolean(i.fields.fir_no?.trim());
+    if (doc === "BOTH_KEYS") return Boolean(i.fields.confirmed);
+    if (doc === "RC") return Boolean(i.fields.reg_no?.trim());
+    return Boolean(i.file);
+  }
+
+  async function toB64(f) {
+    return new Promise((resolve) => {
+      const r = new FileReader();
+      r.onload = () => resolve({ name: f.name, data_base64: r.result });
+      r.readAsDataURL(f);
+    });
+  }
+
+  async function uploadAll() {
+    setBusy(true);
+    setError("");
+    try {
+      const documents = [];
+      for (const [doc, i] of Object.entries(inputs)) {
+        if (!ready(doc)) continue;
+        const f = i.file ? await toB64(i.file) : { name: "", data_base64: "" };
+        documents.push({ doc_type: doc, name: f.name, data_base64: f.data_base64, fields: i.fields });
+      }
+      if (!documents.length) return;
+      const d = await api.uploadDocuments(claim.claim_id, documents);
+      onDone(d);
+    } catch (e) {
+      setError(e.message);
+      setBusy(false);
+    }
+  }
+
+  const anyReady = Object.keys(inputs).some(ready);
+  if (!(claim.missing_documents || []).some((d) => d !== "REPAIR_ESTIMATE")) return null;
+
+  return (
+    <section className="rounded-2xl bg-white border-2 border-peach-300 p-5 space-y-3">
+      <div>
+        <h2 className="font-semibold text-sm">Upload the missing documents</h2>
+        <p className="text-xs text-ink-500 mt-0.5">
+          Snap a photo of each and fill in its details — we verify them automatically the moment you send.
+        </p>
+      </div>
+      {error && <p className="text-xs text-red-600">{error}</p>}
+      <div className="space-y-3">
+        {(claim.missing_documents || [])
+          .filter((d) => d !== "REPAIR_ESTIMATE")
+          .map((doc) => {
+            const i = inputs[doc] || { fields: {} };
+            return (
+              <div key={doc} className={`rounded-xl border p-3.5 ${ready(doc) ? "border-leaf-500/50 bg-leaf-500/5" : "border-cream-200"}`}>
+                <div className="flex items-center justify-between">
+                  <p className="text-sm font-medium">{docLabels[doc] || doc}</p>
+                  {ready(doc) && <span className="text-leaf-500 text-xs font-medium">✓ ready</span>}
+                </div>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => file(doc, e.target.files?.[0] || null)}
+                  className="mt-1.5 text-xs file:mr-2 file:rounded-lg file:border-0 file:bg-cream-100 file:px-3 file:py-1.5 file:font-medium file:text-peach-600"
+                />
+                {doc === "RC" && (
+                  <div className="mt-2 grid grid-cols-2 gap-2">
+                    <input value={i.fields.reg_no || ""} onChange={(e) => field(doc, "reg_no", e.target.value.toUpperCase())} placeholder="Registration no." className="rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
+                    <input value={i.fields.owner_name || ""} onChange={(e) => field(doc, "owner_name", e.target.value)} placeholder="Owner name" className="rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
+                  </div>
+                )}
+                {doc === "DRIVING_LICENCE" && (
+                  <div className="mt-2 grid grid-cols-2 gap-2">
+                    <input value={i.fields.licence_no || ""} onChange={(e) => field(doc, "licence_no", e.target.value)} placeholder="Licence number" className="rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
+                    <input type="date" value={i.fields.expiry_date || ""} onChange={(e) => field(doc, "expiry_date", e.target.value)} className="rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
+                  </div>
+                )}
+                {doc === "FIR" && (
+                  <input value={i.fields.fir_no || ""} onChange={(e) => field(doc, "fir_no", e.target.value)} placeholder="FIR number" className="mt-2 w-full rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
+                )}
+                {doc === "BOTH_KEYS" && (
+                  <button type="button" onClick={() => field(doc, "confirmed", !i.fields.confirmed)} className={`mt-2 rounded-full border px-4 py-1.5 text-sm ${i.fields.confirmed ? "border-leaf-500 bg-leaf-500/10 text-leaf-500" : "border-cream-200"}`}>
+                    {i.fields.confirmed ? "✓" : "○"} I have both keys
+                  </button>
+                )}
+              </div>
+            );
+          })}
+      </div>
+      <button
+        onClick={uploadAll}
+        disabled={busy || !anyReady}
+        className="w-full rounded-2xl bg-peach-500 hover:bg-peach-600 transition text-white font-semibold py-3 disabled:opacity-50"
+      >
+        {busy ? "Sending…" : "Send documents for verification"}
+      </button>
+    </section>
+  );
+}
+
 export default function TrackClaim() {
   const { claimId: urlId } = useParams();
   const navigate = useNavigate();
@@ -395,6 +526,9 @@ export default function TrackClaim() {
               <PhotoUpload claimId={claim.claim_id} onDone={load} />
             )}
           </section>
+
+          {/* upload missing docs right here */}
+          {claim.status === "DOCS_PENDING" && <DocUploadPanel claim={claim} onDone={setClaim} />}
 
           {/* detailed payout */}
           <PayoutBreakdown claim={claim} />

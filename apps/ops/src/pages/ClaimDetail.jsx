@@ -48,6 +48,80 @@ const PART_TYPES = ["metal", "plastic", "rubber", "fibreglass", "glass", "paint"
 
 const TERMINAL_STATUSES_SET = new Set(["APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"]);
 
+const inrDecision = (n) => `₹${(n || 0).toLocaleString("en-IN")}`;
+
+function DecisionPanel({ claim, onDone }) {
+  const [amount, setAmount] = useState(claim.estimated_payable_inr ?? "");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function decide(decision) {
+    setBusy(true);
+    setError("");
+    try {
+      const res = await fetch(`/api/claims/${claim.claim_id}/decision`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision, amount: amount ? Number(amount) : null, note }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.detail || "Decision failed.");
+      onDone(d);
+    } catch (e) {
+      setError(e.message);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="rounded-2xl bg-cream-100 border border-peach-300 p-4 space-y-2.5">
+      <p className="text-sm font-medium">
+        Final decision on {claim.claim_id}
+        <span className="font-normal text-ink-500">
+          {" "}— the customer sees the amount and reason word for word
+        </span>
+      </p>
+      <div className="flex gap-2 items-center">
+        <label className="text-sm text-ink-700 shrink-0">Approve payout</label>
+        <input
+          type="number"
+          min="0"
+          value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+          className="w-36 rounded-xl border border-cream-200 bg-white px-3 py-2 text-sm outline-none focus:border-peach-500"
+        />
+        <span className="text-xs text-ink-500">
+          engine said {inrDecision(claim.estimated_payable_inr)} — adjust from the itemised copy
+        </span>
+      </div>
+      <input
+        value={note}
+        onChange={(e) => setNote(e.target.value)}
+        placeholder="Reason, e.g. estimate verified with garage; bumper replaced not repaired"
+        className="w-full rounded-xl border border-cream-200 bg-white px-4 py-2.5 text-sm outline-none focus:border-peach-500"
+      />
+      {error && <p className="text-xs text-red-600">{error}</p>}
+      <div className="flex gap-2">
+        <button
+          disabled={busy || !note.trim() || !amount}
+          onClick={() => decide("approve")}
+          className="rounded-xl bg-leaf-500 text-white px-5 py-2.5 text-sm font-medium hover:opacity-90 transition disabled:opacity-50"
+        >
+          ✓ Approve {amount ? inrDecision(Number(amount)) : ""}
+        </button>
+        <button
+          disabled={busy || !note.trim()}
+          onClick={() => decide("reject")}
+          className="rounded-xl bg-red-500/10 text-red-500 px-5 py-2.5 text-sm font-medium hover:bg-red-500/20 transition disabled:opacity-50"
+        >
+          ✗ Reject claim
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function SurveyPanel({ claim, onDone }) {
   const [docs, setDocs] = useState(() => {
     const initial = {};
@@ -122,13 +196,41 @@ function SurveyPanel({ claim, onDone }) {
     setError("");
     try {
       const d = await api_post("/estimate/parse-garage-copy", { text: pasteText });
-      setLines(d.lines.map((l) => ({ item: l.item, part_type: l.part_type, amount: l.amount_inr })));
-      setPasteOpen(false);
-      setPasteText("");
-      loadPreview(d.lines.map((l) => ({ part_type: l.part_type, amount: l.amount_inr })));
+      applyParsed(d.lines);
     } catch (e) {
       setError(e.message);
     }
+  }
+
+  function applyParsed(lines) {
+    setLines(lines.map((l) => ({ item: l.item, part_type: l.part_type, amount: l.amount_inr })));
+    setPasteOpen(false);
+    setPasteText("");
+    // suggest part-type corrections and show the payout for exactly this copy
+    api_post("/estimate/suggest", {
+      description: lines.map((l) => l.item).join(", ") + " " + (claim.description || ""),
+      claim_type: claim.claim_type,
+    })
+      .then((d) => setSuggestions((d.suggestions || []).filter((s) => !lines.some((l) => l.item.toLowerCase() === s.item.toLowerCase()))))
+      .catch(() => {});
+    loadPreview(lines.map((l) => ({ part_type: l.part_type, amount: l.amount_inr })));
+  }
+
+  function onGarageFile(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!/\.(txt|csv|tsv)$/i.test(file.name)) {
+      setError("Garage copies work as .csv or .txt — or paste the lines below.");
+      return;
+    }
+    file.text().then((t) => {
+      setError("");
+      try {
+        api_post("/estimate/parse-garage-copy", { text: t }).then((d) => applyParsed(d.lines));
+      } catch (err) {
+        setError(err.message);
+      }
+    });
   }
 
   async function submitSurvey() {
@@ -229,6 +331,15 @@ function SurveyPanel({ claim, onDone }) {
         </div>
         {pasteOpen && (
           <div className="mt-2 rounded-2xl border border-cream-200 bg-cream-50 p-4">
+            <label className="block text-xs text-ink-500 mb-2">
+              Upload the itemised copy (.csv / .txt) or paste its lines:
+              <input
+                type="file"
+                accept=".csv,.txt,.tsv"
+                onChange={onGarageFile}
+                className="mt-1 block text-xs file:mr-2 file:rounded-lg file:border-0 file:bg-cream-100 file:px-3 file:py-2 file:font-medium file:text-peach-600"
+              />
+            </label>
             <textarea
               value={pasteText}
               onChange={(e) => setPasteText(e.target.value)}
@@ -764,6 +875,13 @@ export default function ClaimDetail() {
                 </button>
               </div>
             </div>
+          )}
+
+          {/* final decision: approve a specific payout / reject — the human gate */}
+          {["MANUAL_REVIEW", "SENIOR_REVIEW", "REJECT_RECOMMENDED", "CUSTOMER_CONFIRMATION_PENDING"].includes(
+            claim.status
+          ) && (
+            <DecisionPanel claim={claim} onDone={(d) => { setClaim(d); }} />
           )}
 
           <div className="flex gap-2">
