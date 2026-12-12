@@ -17,7 +17,351 @@ const STATUSES = [
 // Statuses where the reason goes straight to the customer — make it count.
 const CUSTOMER_FACING = new Set(["APPROVED", "SETTLED", "REJECTED", "FAST_TRACK_APPROVED", "DOCS_PENDING", "AUTO_CLOSED"]);
 
+async function api_post(path, body) {
+  const res = await fetch(`/api${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const d = await res.json();
+  if (!res.ok) throw new Error(d.detail || "Request failed.");
+  return d;
+}
+
 const inr = (n) => `₹${(n || 0).toLocaleString("en-IN")}`;
+
+const REQUIRED_DOCS = {
+  accident: ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"],
+  theft: ["RC", "DRIVING_LICENCE", "FIR", "BOTH_KEYS"],
+  flood: ["RC", "PHOTOS", "REPAIR_ESTIMATE"],
+  glass: ["RC", "PHOTOS", "REPAIR_ESTIMATE"],
+};
+const DOC_LABELS = {
+  RC: "Registration certificate (RC)",
+  DRIVING_LICENCE: "Driving licence",
+  REPAIR_ESTIMATE: "Repair estimate",
+  PHOTOS: "Photos of the damage",
+  FIR: "FIR copy",
+  BOTH_KEYS: "Both car keys",
+};
+const PART_TYPES = ["metal", "plastic", "rubber", "fibreglass", "glass", "paint", "labour"];
+
+function SurveyPanel({ claim, onDone }) {
+  const [docs, setDocs] = useState(() => {
+    const initial = {};
+    for (const d of REQUIRED_DOCS[claim.claim_type] || []) {
+      initial[d] = (claim.documents_submitted || []).includes(d);
+    }
+    return initial;
+  });
+  const [lines, setLines] = useState(
+    (claim.estimate || []).map((l) => ({ item: l.item, part_type: l.part_type, amount: l.amount_inr }))
+  );
+  const [suggestions, setSuggestions] = useState([]);
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteText, setPasteText] = useState("");
+  const [preview, setPreview] = useState(null);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  function addLine(line = { item: "", part_type: "metal", amount: "" }) {
+    setLines((ls) => [
+      ...ls,
+      { item: line.item || "", part_type: line.part_type || "metal", amount: line.amount_inr ?? line.amount ?? "" },
+    ]);
+  }
+
+  function updateLine(i, field, value) {
+    const next = [...lines];
+    next[i] = { ...next[i], [field]: value };
+    setLines(next);
+  }
+
+  function loadSuggestions() {
+    api_post("/estimate/suggest", { description: claim.description || "", claim_type: claim.claim_type })
+      .then((d) => setSuggestions(d.suggestions || []))
+      .catch(() => {});
+  }
+
+  function loadPreview(nextLines) {
+    const est = (nextLines ?? lines)
+      .filter((l) => Number(l.amount) > 0)
+      .map((l) => ({ item: l.item, part_type: l.part_type, amount_inr: Number(l.amount) || 0 }));
+    if (!est.length) return setPreview(null);
+    api_post("/estimate/preview", {
+      policy_no: claim.policy_no,
+      claim_type: claim.claim_type,
+      incident_date: claim.incident_date,
+      garage_id: claim.garage_id,
+      estimate: est,
+      declarations: claim.declarations || {},
+      documents_submitted: Object.entries(docs).filter(([, v]) => v).map(([k]) => k),
+    })
+      .then(setPreview)
+      .catch(() => setPreview(null));
+  }
+
+  async function parseGarageCopy() {
+    setError("");
+    try {
+      const d = await api_post("/estimate/parse-garage-copy", { text: pasteText });
+      setLines(d.lines.map((l) => ({ item: l.item, part_type: l.part_type, amount: l.amount_inr })));
+      setPasteOpen(false);
+      setPasteText("");
+      loadPreview(d.lines.map((l) => ({ part_type: l.part_type, amount: l.amount_inr })));
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  async function submitSurvey() {
+    setBusy(true);
+    setError("");
+    try {
+      await api_post(`/claims/${claim.claim_id}/survey`, {
+        estimate: lines
+          .filter((l) => l.item.trim() || Number(l.amount) > 0)
+          .map((l) => ({
+            item: l.item.trim() || "Damage repair",
+            part_type: l.part_type,
+            amount_inr: Number(l.amount) || 0,
+          })),
+        docs_verified: docs,
+        note,
+      });
+      onDone();
+    } catch (e) {
+      setError(e.message);
+      setBusy(false);
+    }
+  }
+
+  const verifiedCount = Object.values(docs).filter(Boolean).length;
+
+  return (
+    <section className="rounded-2xl bg-white border-2 border-peach-300 p-5 space-y-5">
+      <div>
+        <h2 className="font-semibold text-sm">Surveyor assessment</h2>
+        <p className="text-xs text-ink-500 mt-0.5">
+          Validate documents, review the photos, itemise the damage — on submit, the engine triages the claim.
+        </p>
+      </div>
+
+      {error && (
+        <div className="rounded-xl bg-red-50 border border-red-200 text-red-700 text-sm px-4 py-3">{error}</div>
+      )}
+
+      {/* doc validation */}
+      <div>
+        <p className="text-sm font-medium mb-2">
+          Document validation{" "}
+          <span className="font-normal text-ink-500">
+            ({verifiedCount}/{(REQUIRED_DOCS[claim.claim_type] || []).length} verified)
+          </span>
+        </p>
+        <div className="flex flex-wrap gap-2">
+          {(REQUIRED_DOCS[claim.claim_type] || []).map((d) => (
+            <button
+              key={d}
+              type="button"
+              onClick={() => setDocs({ ...docs, [d]: !docs[d] })}
+              className={`rounded-full border px-4 py-2 text-sm transition ${
+                docs[d]
+                  ? "border-leaf-500 bg-leaf-500/10 text-leaf-500"
+                  : "border-cream-200 bg-white hover:border-peach-300"
+              }`}
+            >
+              {docs[d] ? "✓ verified" : "○ unverified"} · {DOC_LABELS[d]}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* photos */}
+      {claim.photos?.length > 0 && (
+        <div>
+          <p className="text-sm font-medium mb-2">Incident photos ({claim.photos.length})</p>
+          <div className="grid grid-cols-4 gap-2">
+            {claim.photos.map((p, i) => (
+              <a key={i} href={p.file} target="_blank" rel="noreferrer">
+                <img
+                  src={p.file}
+                  alt={p.name || "Incident photo"}
+                  className="rounded-xl border border-cream-200 object-cover aspect-square w-full hover:opacity-90"
+                />
+              </a>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* itemised damage copy */}
+      <div>
+        <div className="flex items-center justify-between">
+          <p className="text-sm font-medium">Itemised damage copy</p>
+          <div className="flex gap-3">
+            {(claim.description || "").trim() && suggestions.length === 0 && (
+              <button type="button" onClick={loadSuggestions} className="text-sm font-medium text-peach-600">
+                Suggest from description
+              </button>
+            )}
+            <button type="button" onClick={() => setPasteOpen(!pasteOpen)} className="text-sm font-medium text-peach-600">
+              {pasteOpen ? "Hide paste box" : "Paste garage copy"}
+            </button>
+          </div>
+        </div>
+        {pasteOpen && (
+          <div className="mt-2 rounded-2xl border border-cream-200 bg-cream-50 p-4">
+            <textarea
+              value={pasteText}
+              onChange={(e) => setPasteText(e.target.value)}
+              rows={4}
+              placeholder={"Rear bumper, plastic, 7000\nPaint, 3000\nLabour, 2000"}
+              className="w-full rounded-xl border border-cream-200 bg-white px-3 py-2 text-sm outline-none focus:border-peach-500"
+            />
+            <button
+              type="button"
+              onClick={parseGarageCopy}
+              className="mt-2 rounded-xl bg-peach-500 text-white px-4 py-2 text-sm font-medium hover:bg-peach-600"
+            >
+              Read these lines
+            </button>
+          </div>
+        )}
+        {suggestions.length > 0 && (
+          <div className="mt-2 flex flex-wrap gap-2">
+            {suggestions.map((s) => (
+              <button
+                key={s.item}
+                type="button"
+                onClick={() => {
+                  addLine(s);
+                  setSuggestions(suggestions.filter((x) => x.item !== s.item));
+                }}
+                className="rounded-full border border-peach-300 bg-white px-4 py-2 text-sm hover:border-peach-500 transition"
+              >
+                + {s.item} · {inr(s.amount_inr)}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="mt-2 space-y-2">
+          {lines.map((l, i) => (
+            <div key={i} className="flex gap-2 items-center">
+              <input
+                value={l.item}
+                onChange={(e) => updateLine(i, "item", e.target.value)}
+                placeholder="Item, e.g. Rear bumper"
+                className="flex-1 min-w-0 rounded-xl border border-cream-200 px-3 py-2.5 text-sm outline-none focus:border-peach-500"
+              />
+              <select
+                value={l.part_type}
+                onChange={(e) => updateLine(i, "part_type", e.target.value)}
+                className="rounded-xl border border-cream-200 px-2 py-2.5 text-sm outline-none focus:border-peach-500"
+              >
+                {PART_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="number"
+                min="0"
+                value={l.amount}
+                onChange={(e) => updateLine(i, "amount", e.target.value)}
+                placeholder="₹"
+                className="w-24 rounded-xl border border-cream-200 px-3 py-2.5 text-sm outline-none focus:border-peach-500"
+              />
+              <button
+                type="button"
+                onClick={() => setLines(lines.filter((_, j) => j !== i))}
+                className="text-ink-500 hover:text-red-500 px-1"
+                aria-label="Remove line"
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+          <div className="flex justify-between items-center">
+            <button type="button" onClick={() => addLine()} className="text-sm font-medium text-peach-600">
+              + Add line
+            </button>
+            <p className="text-sm text-ink-700">
+              Gross:{" "}
+              <span className="font-semibold">
+                {inr(lines.reduce((s, l) => s + (Number(l.amount) || 0), 0))}
+              </span>
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* live payout preview for the surveyor */}
+      {preview && (
+        <div className="rounded-2xl bg-cream-100 border border-cream-200 p-4">
+          <div className="flex items-baseline justify-between">
+            <p className="text-sm font-medium">Payout after depreciation & deductible</p>
+            <p className="text-xl font-bold text-leaf-500">{inr(preview.estimated_payable_inr)}</p>
+          </div>
+          <div className="mt-2 space-y-1 text-xs text-ink-700">
+            {preview.lines.map((l, i) => (
+              <div key={i} className="flex justify-between">
+                <span>
+                  {l.item} <span className="text-ink-500 capitalize">({l.part_type})</span>
+                </span>
+                <span>
+                  {inr(l.amount_inr)}
+                  {l.depreciation_pct > 0 && <> −{l.depreciation_pct}% → {inr(l.depreciated_inr)}</>}
+                </span>
+              </div>
+            ))}
+          </div>
+          {preview.integrity_flags.length > 0 && (
+            <ul className="mt-2 pt-2 border-t border-cream-200 space-y-1">
+              {preview.integrity_flags.map((w, i) => (
+                <li key={i} className="text-xs text-amber-soft">
+                  ⚠ {w.reason}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {lines.some((l) => Number(l.amount) > 0) && !preview && (
+        <button
+          type="button"
+          onClick={() => loadPreview()}
+          className="text-sm font-medium text-peach-600"
+        >
+          Preview payout →
+        </button>
+      )}
+
+      {/* submit */}
+      <div>
+        <input
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          placeholder="Survey note, e.g. On-site inspection done, damage matches photos…"
+          className="w-full rounded-xl border border-cream-200 px-4 py-2.5 text-sm outline-none focus:border-peach-500"
+        />
+        <button
+          disabled={busy || lines.length === 0 || verifiedCount === 0}
+          onClick={submitSurvey}
+          className="mt-2 w-full rounded-2xl bg-peach-500 hover:bg-peach-600 transition text-white font-semibold py-3 disabled:opacity-50"
+        >
+          {busy ? "Submitting…" : "Complete survey & run triage"}
+        </button>
+        <p className="mt-1.5 text-[11px] text-ink-500">
+          Verified documents count as held. The engine then decides the route (fast track, review,
+          docs pending…) and the customer is notified.
+        </p>
+      </div>
+    </section>
+  );
+}
 
 export default function ClaimDetail() {
   const { claimId } = useParams();
@@ -115,6 +459,11 @@ export default function ClaimDetail() {
       )}
 
       <div className="mt-5 grid gap-4">
+        {/* surveyor workspace — where the estimate work now lives */}
+        {(claim.status === "SURVEY_PENDING" || claim.status === "DOCS_PENDING") && (
+          <SurveyPanel claim={claim} onDone={load} />
+        )}
+
         {/* integrity warnings */}
         {integrity.length > 0 && (
           <section className="rounded-2xl bg-amber-soft/5 border border-amber-soft/30 p-5">

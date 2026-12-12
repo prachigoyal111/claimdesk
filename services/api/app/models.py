@@ -56,6 +56,7 @@ class Claim(Base):
     missing_documents: Mapped[List] = mapped_column(JSON, default=list)
     engine_trace: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     photos: Mapped[List] = mapped_column(JSON, default=list)
+    docs_verified: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
 
 
 class ClaimEvent(Base):

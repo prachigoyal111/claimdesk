@@ -213,9 +213,15 @@ export default function TrackClaim() {
               <div className="mt-4 rounded-xl bg-cream-100 p-4">
                 <p className="text-sm font-medium">Please send us:</p>
                 <ul className="mt-1.5 space-y-1 text-sm">
-                  {claim.missing_documents.map((d) => (
-                    <li key={d}>📎 {d.replaceAll("_", " ").toLowerCase()}</li>
-                  ))}
+                  {claim.missing_documents.map((d) =>
+                    d === "REPAIR_ESTIMATE" ? (
+                      <li key={d} className="text-ink-700">
+                        ✿ Repair estimate — the surveyor will handle this on inspection
+                      </li>
+                    ) : (
+                      <li key={d}>📎 {d.replaceAll("_", " ").toLowerCase()}</li>
+                    )
+                  )}
                 </ul>
               </div>
             )}

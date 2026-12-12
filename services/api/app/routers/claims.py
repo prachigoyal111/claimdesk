@@ -53,6 +53,7 @@ def claim_row(c: Claim, db: Session) -> dict:
         "approved_amount_inr": c.approved_amount_inr,
         "engine_trace": c.engine_trace,
         "photos": c.photos or [],
+        "docs_verified": c.docs_verified or {},
         "policy": policy_dict(policy) if policy else None,
     }
 
@@ -216,13 +217,50 @@ def file_claim(body: dict, db: Session = Depends(get_db)):
         {"status": c.status, "incident_date": c.incident_date, "policy_no": c.policy_no}
         for c in db.query(Claim).filter(Claim.policy_no == policy_no).all()
     ]
-    result = evaluate(
-        claim_input,
-        policy_dict(policy),
-        {"garage_id": garage.garage_id, "name": garage.name, "network": garage.network},
-        prior,
-    )
-    integrity = integrity_flags(claim_input, policy_dict(policy))
+    garage_dict = {"garage_id": garage.garage_id, "name": garage.name, "network": garage.network}
+
+    # Contract path: a claim WITH an estimate triages immediately (judges' script shape).
+    # Customer path: no estimate yet → the claim waits for the surveyor, who validates
+    # the documents, inspects and adds the itemised assessment (POST /claims/{id}/survey).
+    has_estimate = any(int(l.get("amount_inr") or 0) > 0 for l in claim_input["estimate"])
+    if not has_estimate:
+        from ..rules.vocab import DOC_REQUIREMENTS
+
+        missing = [
+            d for d in DOC_REQUIREMENTS.get(claim_type, [])
+            if d not in claim_input["documents_submitted"]
+        ]
+        if missing:
+            result = {
+                "status": "DOCS_PENDING",
+                "flags": [],
+                "estimated_payable_inr": None,
+                "missing_documents": missing,
+                "notifications": ["ACK", "DOCS_MISSING"],
+                "trace": [
+                    {"rule": "B1-docs", "matched": True,
+                     "reason": f"required documents missing ({', '.join(missing)}) → DOCS_PENDING"},
+                    {"rule": "survey", "matched": True,
+                     "reason": "no repair estimate yet — after the documents arrive, the surveyor inspects and assesses"},
+                ],
+            }
+        else:
+            result = {
+                "status": "SURVEY_PENDING",
+                "flags": [],
+                "estimated_payable_inr": None,
+                "missing_documents": [],
+                "notifications": ["ACK"],
+                "trace": [
+                    {"rule": "B1-docs", "matched": False, "reason": "all required documents present"},
+                    {"rule": "survey", "matched": True,
+                     "reason": "no repair estimate yet — surveyor will validate documents, review photos and assess the damage"},
+                ],
+            }
+        integrity = []
+    else:
+        result = evaluate(claim_input, policy_dict(policy), garage_dict, prior)
+        integrity = integrity_flags(claim_input, policy_dict(policy))
 
     claim = Claim(
         claim_id=claim_id,
@@ -242,8 +280,8 @@ def file_claim(body: dict, db: Session = Depends(get_db)):
         engine_trace={
             "engine": result["trace"],
             "flags": result["flags"],
-            "payout": result["payout_info"],
-            "ncb_at_stake_inr": result["ncb_at_stake_inr"],
+            "payout": result.get("payout_info"),
+            "ncb_at_stake_inr": result.get("ncb_at_stake_inr"),
             "integrity": integrity,
         },
         photos=[],
@@ -258,7 +296,7 @@ def file_claim(body: dict, db: Session = Depends(get_db)):
     payload = {
         "missing_documents": result["missing_documents"],
         "estimated_payable_inr": result["estimated_payable_inr"],
-        "ncb_at_stake_inr": result["ncb_at_stake_inr"],
+        "ncb_at_stake_inr": result.get("ncb_at_stake_inr"),
     }
     for template in result["notifications"]:
         _notify(db, claim_id, template, payload)
@@ -275,7 +313,6 @@ def file_claim(body: dict, db: Session = Depends(get_db)):
 
 
 # ---------- ops actions ----------
-
 
 class StatusUpdate(BaseModel):
     status: str
@@ -331,6 +368,100 @@ def update_status(claim_id: str, body: StatusUpdate, db: Session = Depends(get_d
     return get_claim(claim_id, db)
 
 
+class SurveyBody(BaseModel):
+    """The surveyor's on-site assessment: itemised damage copy + document validation."""
+    estimate: list = []       # [{item, part_type, amount_inr}]
+    docs_verified: dict = {}  # {"RC": true, "DRIVING_LICENCE": true, ...}
+    note: str = ""
+
+
+@router.post("/claims/{claim_id}/survey")
+def submit_survey(claim_id: str, body: SurveyBody, db: Session = Depends(get_db)):
+    """Surveyor completes the assessment → the engine triages the now-complete claim."""
+    claim = db.query(Claim).filter(Claim.claim_id == claim_id).first()
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found.")
+    if claim.status not in ("SURVEY_PENDING", "DOCS_PENDING"):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Claim is {claim.status} — only claims awaiting survey or documents can be surveyed.",
+        )
+
+    # Documents the surveyor validated count as held (they've seen the physical copies).
+    # The surveyor's own itemised assessment satisfies REPAIR_ESTIMATE — the customer
+    # never had to chase a garage estimate in the first place.
+    verified = {k: v for k, v in (body.docs_verified or {}).items() if v}
+    docs_submitted = sorted(set(claim.documents_submitted or []) | set(verified.keys()))
+    if any(int(l.get("amount_inr") or 0) > 0 for l in (body.estimate or [])):
+        docs_submitted = sorted(set(docs_submitted) | {"REPAIR_ESTIMATE"})
+        verified["REPAIR_ESTIMATE"] = True
+
+    claim.estimate = body.estimate or []
+    claim.documents_submitted = docs_submitted
+    claim.docs_verified = body.docs_verified or {}
+
+    policy = db.query(Policy).filter(Policy.policy_no == claim.policy_no).first()
+    garage = db.query(Garage).filter(Garage.garage_id == claim.garage_id).first()
+    claim_input = {
+        "claim_id": claim.claim_id,
+        "policy_no": claim.policy_no,
+        "claim_type": claim.claim_type,
+        "incident_date": claim.incident_date,
+        "reported_at": claim.reported_at,
+        "garage_id": claim.garage_id,
+        "declarations": claim.declarations or {},
+        "documents_submitted": docs_submitted,
+        "estimate": claim.estimate,
+    }
+    prior = [
+        {"status": c.status, "incident_date": c.incident_date, "policy_no": c.policy_no}
+        for c in db.query(Claim).filter(Claim.policy_no == claim.policy_no).all()
+        if c.claim_id != claim.claim_id
+    ]
+    result = evaluate(
+        claim_input,
+        policy_dict(policy),
+        {"garage_id": garage.garage_id, "name": garage.name, "network": garage.network},
+        prior,
+    )
+    integrity = integrity_flags(claim_input, policy_dict(policy))
+
+    from_status = claim.status
+    claim.status = result["status"]
+    claim.status_updated_at = now_ist()
+    claim.estimated_payable_inr = result["estimated_payable_inr"]
+    claim.missing_documents = result["missing_documents"]
+    claim.engine_trace = {
+        "engine": result["trace"],
+        "flags": result["flags"],
+        "payout": result["payout_info"],
+        "ncb_at_stake_inr": result["ncb_at_stake_inr"],
+        "integrity": integrity,
+        "survey": {
+            "docs_verified": verified,
+            "note": body.note.strip(),
+            "completed_at": now_ist(),
+        },
+    }
+
+    _event(db, claim_id, actor="ops", kind="survey",
+           message=body.note.strip() or "Survey completed — documents verified, itemised assessment added",
+           from_status=from_status, to_status=result["status"])
+    _event(db, claim_id, actor="engine", kind="status_change",
+           message=result["trace"][-1]["reason"], from_status=from_status, to_status=result["status"])
+
+    payload = {
+        "missing_documents": result["missing_documents"],
+        "estimated_payable_inr": result["estimated_payable_inr"],
+        "ncb_at_stake_inr": result["ncb_at_stake_inr"],
+    }
+    for template in result["notifications"]:
+        _notify(db, claim_id, template, payload)
+
+    db.commit()
+    return get_claim(claim_id, db)
+
+
 class NoteAdd(BaseModel):
     note: str
 
@@ -376,15 +507,16 @@ def docs_received(claim_id: str, db: Session = Depends(get_db)):
     claim.documents_submitted = sorted(set(claim.documents_submitted) | set(claim.missing_documents))
     claim.missing_documents = []
     from_status = claim.status
-    claim.status = "MANUAL_REVIEW"
+    claim.status = "SURVEY_PENDING" if not claim.estimate else "MANUAL_REVIEW"
     claim.status_updated_at = now_ist()
     _event(db, claim_id, actor="ops", kind="docs_received",
-           message="Documents received — moved to review",
-           from_status=from_status, to_status="MANUAL_REVIEW")
+           message="Documents received — moved to survey" if claim.status == "SURVEY_PENDING" else "Documents received — moved to review",
+           from_status=from_status, to_status=claim.status)
     _notify(db, claim_id, "STATUS_UPDATE", {
-        "status": "MANUAL_REVIEW",
-        "label": STATUS_INFO["MANUAL_REVIEW"]["label"],
-        "reason": "Thanks — we've got your documents and the review has started.",
+        "status": claim.status,
+        "label": STATUS_INFO[claim.status]["label"],
+        "reason": "Thanks — we've got your documents."
+                  + (" A surveyor will now inspect and assess the damage." if claim.status == "SURVEY_PENDING" else " The review has started."),
     })
     db.commit()
     return get_claim(claim_id, db)

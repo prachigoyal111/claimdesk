@@ -5,6 +5,7 @@ never disagree about what a status is called.
 """
 
 ALLOWED_STATUSES = [
+    "SURVEY_PENDING",
     "DOCS_PENDING",
     "MANUAL_REVIEW",
     "SENIOR_REVIEW",
@@ -38,6 +39,10 @@ DOC_LABELS = {
 
 # Customer-facing copy per status: what is happening + what happens next.
 STATUS_INFO = {
+    "SURVEY_PENDING": {
+        "label": "Surveyor inspection in progress",
+        "next": "A surveyor will verify your documents, go through the photos and prepare the itemised assessment. Nothing needed from you right now.",
+    },
     "DOCS_PENDING": {
         "label": "Waiting for documents",
         "next": "Send the missing documents listed below. We'll remind you if anything is still open.",

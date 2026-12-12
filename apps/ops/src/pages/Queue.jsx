@@ -1,8 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
-// The three lanes from our design: what needs a human first.
+// The work lanes: what needs a human first.
 const LANES = [
+  {
+    id: "survey",
+    name: "Survey needed",
+    hint: "Awaiting surveyor inspection & assessment",
+    statuses: ["SURVEY_PENDING"],
+    dot: "bg-peach-500",
+  },
   {
     id: "attention",
     name: "Needs attention",
@@ -27,6 +34,7 @@ const LANES = [
 ];
 
 const STATUS_BADGE = {
+  SURVEY_PENDING: "bg-peach-500/10 text-peach-600",
   DOCS_PENDING: "bg-amber-soft/10 text-amber-soft",
   MANUAL_REVIEW: "bg-peach-500/10 text-peach-600",
   SENIOR_REVIEW: "bg-red-500/10 text-red-500",
