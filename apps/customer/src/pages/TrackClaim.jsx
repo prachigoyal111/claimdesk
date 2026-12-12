@@ -130,6 +130,138 @@ function PhotoUpload({ claimId, onDone }) {
   );
 }
 
+const inr = (n) => `₹${(n || 0).toLocaleString("en-IN")}`;
+
+const TERMINAL = ["APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"];
+
+function PayoutBreakdown({ claim }) {
+  const payout = claim.engine_trace?.payout;
+  if (!payout?.lines?.length || claim.estimated_payable_inr == null) return null;
+  return (
+    <section className="rounded-2xl bg-white border-2 border-peach-300 p-5">
+      <div className="flex items-baseline justify-between">
+        <h2 className="font-semibold text-sm">Your estimated payout, in detail</h2>
+        <p className="text-2xl font-bold text-leaf-500">{inr(claim.estimated_payable_inr)}</p>
+      </div>
+      <div className="mt-3 space-y-1.5 text-sm text-ink-700">
+        {payout.lines.map((l, i) => (
+          <div key={i} className="flex justify-between">
+            <span>
+              {l.item} <span className="text-ink-500 capitalize">({l.part_type})</span>
+            </span>
+            <span>
+              {inr(l.amount_inr)}
+              {l.depreciation_pct > 0 && (
+                <span className="text-ink-500">
+                  {" "}−{l.depreciation_pct}% → <span className="font-medium text-ink-700">{inr(l.depreciated_inr)}</span>
+                </span>
+              )}
+            </span>
+          </div>
+        ))}
+        <div className="flex justify-between pt-2 border-t border-cream-200">
+          <span>After depreciation</span>
+          <span>{inr(payout.depreciated_subtotal_inr)}</span>
+        </div>
+        <div className="flex justify-between">
+          <span>Compulsory deductible</span>
+          <span>−{inr(payout.deductible_inr)}</span>
+        </div>
+        {payout.zero_dep_applies && (
+          <p className="text-xs text-leaf-500">✓ Zero-dep add-on applied — no depreciation charged</p>
+        )}
+        {claim.claim_type === "theft" && (
+          <p className="text-xs text-ink-500">Theft pays the car's IDV minus the deductible.</p>
+        )}
+      </div>
+      <p className="mt-3 text-[11px] text-ink-500">
+        Estimate based on the surveyor's assessment — the final amount is confirmed at approval.
+      </p>
+    </section>
+  );
+}
+
+function ChatWindow({ claim, onSent }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const closed = TERMINAL.includes(claim.status);
+  const thread = claim.events.filter((e) => e.kind === "chat");
+
+  async function send() {
+    if (!text.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      const d = await api.chat(claim.claim_id, text, "customer");
+      onSent(d);
+      setText("");
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section>
+      <h2 className="font-semibold mb-2">Chat with the claims desk</h2>
+      <div className="rounded-2xl bg-white border border-cream-200 p-4">
+        {thread.length === 0 ? (
+          <p className="text-sm text-ink-500">
+            Questions about your claim? Add to the discussion here — the claims desk replies in this thread.
+          </p>
+        ) : (
+          <div className="space-y-2.5 max-h-64 overflow-y-auto">
+            {thread.map((m) => (
+              <div
+                key={m.id}
+                className={`flex ${m.actor === "customer" ? "justify-end" : "justify-start"}`}
+              >
+                <div
+                  className={`max-w-[80%] rounded-2xl px-4 py-2.5 text-sm ${
+                    m.actor === "customer"
+                      ? "bg-peach-500 text-white rounded-br-md"
+                      : "bg-cream-100 text-ink-900 rounded-bl-md"
+                  }`}
+                >
+                  <p>{m.message}</p>
+                  <p className={`text-[10px] mt-1 ${m.actor === "customer" ? "text-white/70" : "text-ink-500"}`}>
+                    {m.actor === "customer" ? "You" : "Claims desk"} · {m.created_at.replace("T", " ").slice(0, 16)}
+                  </p>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        {closed ? (
+          <p className="mt-3 text-xs text-ink-500">This claim is closed — the conversation is read-only.</p>
+        ) : (
+          <>
+            <div className="mt-3 flex gap-2">
+              <input
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && send()}
+                placeholder="Type a message…"
+                className="flex-1 rounded-xl border border-cream-200 px-4 py-2.5 text-sm outline-none focus:border-peach-500"
+              />
+              <button
+                onClick={send}
+                disabled={busy || !text.trim()}
+                className="rounded-xl bg-peach-500 text-white px-5 py-2.5 text-sm font-medium hover:bg-peach-600 transition disabled:opacity-50"
+              >
+                Send
+              </button>
+            </div>
+            {error && <p className="mt-1.5 text-xs text-red-600">{error}</p>}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export default function TrackClaim() {
   const { claimId: urlId } = useParams();
   const navigate = useNavigate();
@@ -265,6 +397,12 @@ export default function TrackClaim() {
               <PhotoUpload claimId={claim.claim_id} onDone={load} />
             )}
           </section>
+
+          {/* detailed payout */}
+          <PayoutBreakdown claim={claim} />
+
+          {/* chat with the claims desk */}
+          <ChatWindow claim={claim} onSent={setClaim} />
 
           {/* timeline */}
           <section>

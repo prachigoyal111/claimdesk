@@ -46,6 +46,8 @@ const DOC_LABELS = {
 };
 const PART_TYPES = ["metal", "plastic", "rubber", "fibreglass", "glass", "paint", "labour"];
 
+const TERMINAL_STATUSES_SET = new Set(["APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"]);
+
 function SurveyPanel({ claim, onDone }) {
   const [docs, setDocs] = useState(() => {
     const initial = {};
@@ -57,13 +59,27 @@ function SurveyPanel({ claim, onDone }) {
   const [lines, setLines] = useState(
     (claim.estimate || []).map((l) => ({ item: l.item, part_type: l.part_type, amount: l.amount_inr }))
   );
-  const [suggestions, setSuggestions] = useState([]);
+  const [suggestions, setSuggestions] = useState(() => claim.engine_trace?.description_analysis?.suggested_lines || []);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState("");
   const [preview, setPreview] = useState(null);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  // suggestions come from the customer's own description (deterministic keyword
+  // extraction), preloaded so the surveyor starts from real signal, not a blank page
+  const [suggestLoaded, setSuggestLoaded] = useState(
+    Boolean(claim.engine_trace?.description_analysis?.suggested_lines?.length)
+  );
+
+  useEffect(() => {
+    if (suggestLoaded || !(claim.description || "").trim()) return;
+    api_post("/estimate/suggest", { description: claim.description, claim_type: claim.claim_type })
+      .then((d) => setSuggestions(d.suggestions || []))
+      .catch(() => {})
+      .finally(() => setSuggestLoaded(true));
+  }, []); // eslint-disable-line
 
   function addLine(line = { item: "", part_type: "metal", amount: "" }) {
     setLines((ls) => [
@@ -464,6 +480,80 @@ export default function ClaimDetail() {
           <SurveyPanel claim={claim} onDone={load} />
         )}
 
+        {/* what the customer described — keyword extraction for the reviewer */}
+        {claim.description && trace.description_analysis && (
+          <section className="rounded-2xl bg-white border border-cream-200 p-5">
+            <h2 className="font-semibold text-sm">What the customer described</h2>
+            <p className="mt-1.5 text-sm text-ink-700 italic">"{claim.description}"</p>
+            <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+              {trace.description_analysis.incident_type && (
+                <span className="rounded-full bg-peach-500/10 text-peach-600 px-3 py-1 font-medium">
+                  Likely: {trace.description_analysis.incident_type}
+                </span>
+              )}
+              {(trace.description_analysis.keywords || []).map((k) => (
+                <span key={k} className="rounded-full bg-cream-100 text-ink-700 px-3 py-1">
+                  {k}
+                </span>
+              ))}
+            </div>
+            {(trace.description_analysis.suggested_lines || []).length > 0 && (
+              <p className="mt-2 text-xs text-ink-500">
+                Suggested estimate lines from this description are pre-loaded in the surveyor workspace.
+              </p>
+            )}
+          </section>
+        )}
+
+        {/* customer-uploaded documents — auto-verified by the backend */}
+        {claim.doc_uploads?.length > 0 && (
+          <section className="rounded-2xl bg-white border border-cream-200 p-5">
+            <h2 className="font-semibold text-sm">
+              Customer documents ({claim.doc_uploads.length}) — auto-verified
+            </h2>
+            <div className="mt-3 space-y-2.5">
+              {claim.doc_uploads.map((d, i) => (
+                <div key={i} className="flex gap-3 items-start">
+                  {d.file ? (
+                    <a href={d.file} target="_blank" rel="noreferrer" className="shrink-0">
+                      <img
+                        src={d.file}
+                        alt={d.doc_type}
+                        className="w-14 h-14 rounded-xl border border-cream-200 object-cover hover:opacity-90"
+                      />
+                    </a>
+                  ) : (
+                    <span className="w-14 h-14 shrink-0 rounded-xl bg-cream-100 grid place-items-center text-xl">📄</span>
+                  )}
+                  <div className="flex-1 text-sm">
+                    <p className="font-medium">
+                      {d.doc_type.replaceAll("_", " ")}{" "}
+                      <span
+                        className={`ml-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                          d.status === "verified"
+                            ? "bg-leaf-500/10 text-leaf-500"
+                            : d.status === "warning"
+                              ? "bg-amber-soft/10 text-amber-soft"
+                              : "bg-red-500/10 text-red-500"
+                        }`}
+                      >
+                        {d.status === "verified" ? "✓ auto-verified" : d.status === "warning" ? "⚠ check" : "✗ failed"}
+                      </span>
+                    </p>
+                    {d.note && <p className="text-xs text-ink-700 mt-0.5">{d.note}</p>}
+                    <p className="text-xs text-ink-500 mt-0.5">
+                      {Object.entries(d.fields || {})
+                        .filter(([k, v]) => v && k !== "confirmed")
+                        .map(([k, v]) => `${k.replace("_", " ")}: ${v}`)
+                        .join(" · ")}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
         {/* integrity warnings */}
         {integrity.length > 0 && (
           <section className="rounded-2xl bg-amber-soft/5 border border-amber-soft/30 p-5">
@@ -692,20 +782,53 @@ export default function ClaimDetail() {
             </button>
           </div>
 
-          <div className="flex gap-2">
-            <input
-              value={message}
-              onChange={(e) => setMessage(e.target.value)}
-              placeholder="Message the customer — lands in their inbox…"
-              className="flex-1 rounded-xl border border-cream-200 px-4 py-2.5 text-sm outline-none focus:border-peach-500"
-            />
-            <button
-              disabled={busy || !message.trim()}
-              onClick={() => act("/message", { message })}
-              className="rounded-xl border border-peach-500 text-peach-600 px-5 py-2.5 text-sm font-medium hover:bg-peach-500/10 transition disabled:opacity-50"
-            >
-              Send
-            </button>
+          {/* two-way chat with the customer */}
+          <div>
+            <p className="text-sm font-medium mb-2">Conversation with the customer</p>
+            {claim.events.filter((e) => e.kind === "chat").length > 0 ? (
+              <div className="space-y-2 max-h-56 overflow-y-auto mb-2">
+                {claim.events
+                  .filter((e) => e.kind === "chat")
+                  .map((m) => (
+                    <div key={m.id} className={`flex ${m.actor === "ops" ? "justify-end" : "justify-start"}`}>
+                      <div
+                        className={`max-w-[80%] rounded-2xl px-4 py-2.5 text-sm ${
+                          m.actor === "ops"
+                            ? "bg-peach-500 text-white rounded-br-md"
+                            : "bg-cream-100 text-ink-900 rounded-bl-md"
+                        }`}
+                      >
+                        <p>{m.message}</p>
+                        <p className={`text-[10px] mt-1 ${m.actor === "ops" ? "text-white/70" : "text-ink-500"}`}>
+                          {m.actor === "ops" ? "You (ops)" : "Customer"} · {m.created_at.replace("T", " ").slice(0, 16)}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            ) : (
+              <p className="text-xs text-ink-500 mb-2">
+                No messages yet — anything you send lands in the customer's claim chat.
+              </p>
+            )}
+            {!TERMINAL_STATUSES_SET.has(claim.status) && (
+              <div className="flex gap-2">
+                <input
+                  value={message}
+                  onChange={(e) => setMessage(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && message.trim() && act("/chat", { message, from_role: "ops" })}
+                  placeholder="Reply to the customer…"
+                  className="flex-1 rounded-xl border border-cream-200 px-4 py-2.5 text-sm outline-none focus:border-peach-500"
+                />
+                <button
+                  disabled={busy || !message.trim()}
+                  onClick={() => act("/chat", { message, from_role: "ops" })}
+                  className="rounded-xl border border-peach-500 text-peach-600 px-5 py-2.5 text-sm font-medium hover:bg-peach-500/10 transition disabled:opacity-50"
+                >
+                  Send
+                </button>
+              </div>
+            )}
           </div>
         </section>
 

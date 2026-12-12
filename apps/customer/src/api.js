@@ -24,4 +24,11 @@ export const api = {
   parseGarageCopy: (body) => request("/estimate/parse-garage-copy", { method: "POST", body: JSON.stringify(body) }),
   uploadPhotos: (claimId, files) =>
     request(`/claims/${encodeURIComponent(claimId)}/photos`, { method: "POST", body: JSON.stringify({ files }) }),
+  uploadDocuments: (claimId, documents) =>
+    request(`/claims/${encodeURIComponent(claimId)}/documents`, { method: "POST", body: JSON.stringify({ documents }) }),
+  chat: (claimId, message, fromRole) =>
+    request(`/claims/${encodeURIComponent(claimId)}/chat`, {
+      method: "POST",
+      body: JSON.stringify({ message, from_role: fromRole }),
+    }),
 };

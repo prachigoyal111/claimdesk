@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..models import Claim, ClaimEvent, Garage, Notification, Policy
-from ..rules.engine import evaluate, integrity_flags
+from ..rules.engine import CAUSE_EXCLUSIONS, evaluate, has_exclusion, integrity_flags
+from ..rules.suggest import analyze_description
 from ..rules.vocab import ALLOWED_STATUSES, DOC_REQUIREMENTS, STATUS_INFO
 from ..utils import now_ist
 from .lookups import policy_dict
@@ -54,6 +55,7 @@ def claim_row(c: Claim, db: Session) -> dict:
         "engine_trace": c.engine_trace,
         "photos": c.photos or [],
         "docs_verified": c.docs_verified or {},
+        "doc_uploads": c.doc_uploads or [],
         "policy": policy_dict(policy) if policy else None,
     }
 
@@ -173,6 +175,117 @@ def get_claim(claim_id: str, db: Session = Depends(get_db)):
 # ---------- filing ----------
 
 
+def _has_ack(db, claim_id: str) -> bool:
+    return (
+        db.query(Notification)
+        .filter(Notification.claim_id == claim_id, Notification.template == "ACK")
+        .first()
+        is not None
+    )
+
+
+def _new_notifications(db, claim_id: str, templates: list) -> list:
+    """Drop the ACK on re-triage — the customer already got their acknowledgement."""
+    acked = _has_ack(db, claim_id)
+    return [t for t in templates if not (acked and t == "ACK")]
+
+
+def route_claim(claim_input: dict, policy_d: dict, garage_d: dict, prior: list) -> dict:
+    """One routing decision used everywhere (filing, doc upload, survey):
+    - claim WITH an estimate → full engine triage (judges' contract shape)
+    - claim WITHOUT an estimate → docs check, then SURVEY_PENDING
+      (the surveyor assesses; the customer never estimates)"""
+    from ..rules.vocab import DOC_REQUIREMENTS
+
+    has_estimate = any(int(l.get("amount_inr") or 0) > 0 for l in claim_input.get("estimate") or [])
+    if has_estimate:
+        result = evaluate(claim_input, policy_d, garage_d, prior)
+        result["integrity"] = integrity_flags(claim_input, policy_d)
+        return result
+
+    # Customer-side documents only — REPAIR_ESTIMATE is the surveyor's job
+    # (their itemised assessment satisfies it at survey time).
+    customer_docs = [
+        d for d in DOC_REQUIREMENTS.get(claim_input.get("claim_type", ""), [])
+        if d != "REPAIR_ESTIMATE"
+    ]
+    missing = [d for d in customer_docs if d not in (claim_input.get("documents_submitted") or [])]
+
+    # R1/R2 apply even before the surveyor's estimate exists — an expired licence
+    # or an inactive policy kills the claim at filing time, not after assessment.
+    incident = claim_input.get("incident_date", "")
+    policy_active = policy_d.get("start_date", "") <= incident <= policy_d.get("end_date", "")
+    if not policy_active:
+        return {
+            "status": "REJECT_RECOMMENDED",
+            "flags": ["POLICY_INACTIVE"],
+            "estimated_payable_inr": 0,
+            "missing_documents": [],
+            "notifications": ["ACK"],
+            "trace": [
+                {"rule": "R1", "matched": True,
+                 "reason": f"R1: policy {policy_d.get('policy_no')} ran {policy_d.get('start_date')} → {policy_d.get('end_date')}, "
+                           f"incident {incident} is outside it → REJECT_RECOMMENDED, payout ₹0"},
+            ],
+            "payout_info": None,
+            "ncb_at_stake_inr": None,
+            "integrity": [],
+        }
+    if has_exclusion(claim_input):
+        decl = claim_input.get("declarations") or {}
+        why = (
+            "cause was mechanical/electrical breakdown or wear & tear"
+            if (decl.get("cause") or "") in CAUSE_EXCLUSIONS
+            else "a policy exclusion applies (M-6: licence / alcohol / commercial use)"
+        )
+        return {
+            "status": "REJECT_RECOMMENDED",
+            "flags": ["EXCLUSION"],
+            "estimated_payable_inr": 0,
+            "missing_documents": [],
+            "notifications": ["ACK"],
+            "trace": [
+                {"rule": "R2", "matched": True,
+                 "reason": f"R2: {why} → REJECT_RECOMMENDED, payout ₹0. A human confirms before the customer is told."},
+            ],
+            "payout_info": None,
+            "ncb_at_stake_inr": None,
+            "integrity": [],
+        }
+    if missing:
+        return {
+            "status": "DOCS_PENDING",
+            "flags": [],
+            "estimated_payable_inr": None,
+            "missing_documents": missing,
+            "notifications": ["ACK", "DOCS_MISSING"],
+            "trace": [
+                {"rule": "B1-docs", "matched": True,
+                 "reason": f"required documents missing ({', '.join(missing)}) → DOCS_PENDING"},
+                {"rule": "survey", "matched": True,
+                 "reason": "no repair estimate yet — after the documents arrive, the surveyor inspects and assesses"},
+            ],
+            "payout_info": None,
+            "ncb_at_stake_inr": None,
+            "integrity": [],
+        }
+    return {
+        "status": "SURVEY_PENDING",
+        "flags": [],
+        "estimated_payable_inr": None,
+        "missing_documents": [],
+        "notifications": ["ACK"],
+        "trace": [
+            {"rule": "B1-docs", "matched": False, "reason": "all required documents present"},
+            {"rule": "survey", "matched": True,
+             "reason": "no repair estimate yet — surveyor will validate documents, review photos and assess the damage"},
+        ],
+        "payout_info": None,
+        "ncb_at_stake_inr": None,
+        "integrity": [],
+    }
+
+
 @router.post("/claims")
 def file_claim(body: dict, db: Session = Depends(get_db)):
     """File a claim. Body shape matches practice_claims.json entries (contract endpoint)."""
@@ -219,48 +332,9 @@ def file_claim(body: dict, db: Session = Depends(get_db)):
     ]
     garage_dict = {"garage_id": garage.garage_id, "name": garage.name, "network": garage.network}
 
-    # Contract path: a claim WITH an estimate triages immediately (judges' script shape).
-    # Customer path: no estimate yet → the claim waits for the surveyor, who validates
-    # the documents, inspects and adds the itemised assessment (POST /claims/{id}/survey).
-    has_estimate = any(int(l.get("amount_inr") or 0) > 0 for l in claim_input["estimate"])
-    if not has_estimate:
-        from ..rules.vocab import DOC_REQUIREMENTS
-
-        missing = [
-            d for d in DOC_REQUIREMENTS.get(claim_type, [])
-            if d not in claim_input["documents_submitted"]
-        ]
-        if missing:
-            result = {
-                "status": "DOCS_PENDING",
-                "flags": [],
-                "estimated_payable_inr": None,
-                "missing_documents": missing,
-                "notifications": ["ACK", "DOCS_MISSING"],
-                "trace": [
-                    {"rule": "B1-docs", "matched": True,
-                     "reason": f"required documents missing ({', '.join(missing)}) → DOCS_PENDING"},
-                    {"rule": "survey", "matched": True,
-                     "reason": "no repair estimate yet — after the documents arrive, the surveyor inspects and assesses"},
-                ],
-            }
-        else:
-            result = {
-                "status": "SURVEY_PENDING",
-                "flags": [],
-                "estimated_payable_inr": None,
-                "missing_documents": [],
-                "notifications": ["ACK"],
-                "trace": [
-                    {"rule": "B1-docs", "matched": False, "reason": "all required documents present"},
-                    {"rule": "survey", "matched": True,
-                     "reason": "no repair estimate yet — surveyor will validate documents, review photos and assess the damage"},
-                ],
-            }
-        integrity = []
-    else:
-        result = evaluate(claim_input, policy_dict(policy), garage_dict, prior)
-        integrity = integrity_flags(claim_input, policy_dict(policy))
+    result = route_claim(claim_input, policy_dict(policy), garage_dict, prior)
+    integrity = result.get("integrity", [])
+    analysis = analyze_description(body.get("description", ""), claim_type)
 
     claim = Claim(
         claim_id=claim_id,
@@ -283,8 +357,10 @@ def file_claim(body: dict, db: Session = Depends(get_db)):
             "payout": result.get("payout_info"),
             "ncb_at_stake_inr": result.get("ncb_at_stake_inr"),
             "integrity": integrity,
+            "description_analysis": analysis,
         },
         photos=[],
+        doc_uploads=[],
     )
     db.add(claim)
 
@@ -418,13 +494,13 @@ def submit_survey(claim_id: str, body: SurveyBody, db: Session = Depends(get_db)
         for c in db.query(Claim).filter(Claim.policy_no == claim.policy_no).all()
         if c.claim_id != claim.claim_id
     ]
-    result = evaluate(
+    result = route_claim(
         claim_input,
         policy_dict(policy),
         {"garage_id": garage.garage_id, "name": garage.name, "network": garage.network},
         prior,
     )
-    integrity = integrity_flags(claim_input, policy_dict(policy))
+    integrity = result.get("integrity", [])
 
     from_status = claim.status
     claim.status = result["status"]
@@ -434,9 +510,10 @@ def submit_survey(claim_id: str, body: SurveyBody, db: Session = Depends(get_db)
     claim.engine_trace = {
         "engine": result["trace"],
         "flags": result["flags"],
-        "payout": result["payout_info"],
-        "ncb_at_stake_inr": result["ncb_at_stake_inr"],
+        "payout": result.get("payout_info"),
+        "ncb_at_stake_inr": result.get("ncb_at_stake_inr"),
         "integrity": integrity,
+        "description_analysis": analyze_description(claim.description or "", claim.claim_type),
         "survey": {
             "docs_verified": verified,
             "note": body.note.strip(),
@@ -453,9 +530,9 @@ def submit_survey(claim_id: str, body: SurveyBody, db: Session = Depends(get_db)
     payload = {
         "missing_documents": result["missing_documents"],
         "estimated_payable_inr": result["estimated_payable_inr"],
-        "ncb_at_stake_inr": result["ncb_at_stake_inr"],
+        "ncb_at_stake_inr": result.get("ncb_at_stake_inr"),
     }
-    for template in result["notifications"]:
+    for template in _new_notifications(db, claim_id, result["notifications"]):
         _notify(db, claim_id, template, payload)
 
     db.commit()
@@ -572,5 +649,208 @@ def photos_reviewed(claim_id: str, db: Session = Depends(get_db)):
     if not claim:
         raise HTTPException(status_code=404, detail="Claim not found.")
     _event(db, claim_id, actor="ops", kind="note", message="Incident photos reviewed")
+    db.commit()
+    return get_claim(claim_id, db)
+
+
+# ---------- document upload + automatic validation ----------
+
+TERMINAL_STATUSES = {"APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"}
+
+
+class DocUploadItem(BaseModel):
+    doc_type: str
+    name: str = ""
+    data_base64: str = ""  # optional image of the document
+    fields: dict = {}      # key values typed from the document (licence no, expiry, ...)
+
+
+class DocsUpload(BaseModel):
+    documents: list[DocUploadItem]
+
+
+def _validate_document(doc: DocUploadItem, policy: Policy, incident_date: str) -> dict:
+    """Real validation on the document's key fields. The image is stored for the
+    ops desk to cross-check; the fields are what the rules act on."""
+    f = doc.fields or {}
+    entry = {"doc_type": doc.doc_type, "name": doc.name, "fields": f,
+             "status": "verified", "note": "", "file": None}
+
+    if doc.doc_type == "DRIVING_LICENCE":
+        licence_no = (f.get("licence_no") or "").strip()
+        expiry = (f.get("expiry_date") or "").strip()
+        holder = (f.get("holder_name") or "").strip().lower()
+        if not licence_no:
+            entry["status"], entry["note"] = "rejected", "Licence number is missing — a valid licence is required (M-6)."
+        elif expiry and expiry < incident_date:
+            entry["status"], entry["note"] = (
+                "rejected",
+                f"Licence expired on {expiry}, before the incident on {incident_date}. Not a valid licence (M-6).",
+            )
+        elif holder and policy and holder != policy.holder_first_name.lower():
+            entry["status"], entry["note"] = (
+                "warning",
+                f"Licence name '{f.get('holder_name')}' doesn't match the policyholder ({policy.holder_first_name}). Verify who was driving.",
+            )
+    elif doc.doc_type == "RC":
+        reg = (f.get("reg_no") or "").replace(" ", "").upper()
+        vehicle_reg = (policy.vehicle_reg_no if policy else "").replace(" ", "").upper()
+        if reg and vehicle_reg and reg != vehicle_reg:
+            entry["status"], entry["note"] = (
+                "warning",
+                f"RC registration {reg} doesn't match the insured vehicle ({vehicle_reg}). Verify the vehicle.",
+            )
+        owner = (f.get("owner_name") or "").strip().lower()
+        if owner and policy and owner != policy.holder_first_name.lower():
+            entry["note"] = (entry["note"] + " " if entry["note"] else "") + \
+                f"RC owner '{f.get('owner_name')}' differs from the policyholder ({policy.holder_first_name})."
+    elif doc.doc_type == "FIR":
+        if not (f.get("fir_no") or "").strip():
+            entry["status"], entry["note"] = "rejected", "FIR number is missing — theft claims need a filed FIR."
+    elif doc.doc_type == "BOTH_KEYS":
+        if not f.get("confirmed"):
+            entry["status"], entry["note"] = "rejected", "Both keys must be available for a theft claim."
+    return entry
+
+
+@router.post("/claims/{claim_id}/documents")
+def upload_documents(claim_id: str, body: DocsUpload, db: Session = Depends(get_db)):
+    """Customer uploads required documents. Each is auto-validated on its key
+    fields (expired licence → exclusion → REJECT_RECOMMENDED per M-6);
+    images are stored for the ops desk to view. The claim is re-routed after."""
+    claim = db.query(Claim).filter(Claim.claim_id == claim_id).first()
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found.")
+    if claim.status in TERMINAL_STATUSES:
+        raise HTTPException(status_code=422, detail="This claim is closed — documents can't be added.")
+    if not body.documents:
+        raise HTTPException(status_code=422, detail="No documents were provided.")
+
+    policy = db.query(Policy).filter(Policy.policy_no == claim.policy_no).first()
+    dest = UPLOADS / claim_id / "docs"
+    dest.mkdir(parents=True, exist_ok=True)
+
+    updated = list(claim.doc_uploads or [])
+    submitted = list(claim.documents_submitted or [])
+    licence_rejected = False
+    for doc in body.documents:
+        entry = _validate_document(doc, policy, claim.incident_date)
+        if doc.data_base64:
+            import base64
+
+            raw = doc.data_base64
+            if "," in raw:
+                raw = raw.split(",", 1)[1]
+            try:
+                data = base64.b64decode(raw)
+            except Exception:
+                raise HTTPException(status_code=422, detail=f"Couldn't read {doc.name or doc.doc_type}.")
+            suffix = Path(doc.name or "doc.jpg").suffix or ".jpg"
+            fname = f"doc_{len(updated)}_{datetime.now().strftime('%H%M%S%f')}{suffix}"
+            (dest / fname).write_bytes(data)
+            entry["file"] = f"/api/uploads/{claim_id}/docs/{fname}"
+        if entry["status"] != "rejected":
+            submitted = sorted(set(submitted) | {doc.doc_type})
+        if entry["status"] == "rejected" and doc.doc_type == "DRIVING_LICENCE":
+            licence_rejected = True
+        updated.append(entry)
+
+    claim.doc_uploads = updated
+    claim.documents_submitted = submitted
+
+    # An invalid licence is an M-6 exclusion: the declaration changes, the engine re-routes.
+    if licence_rejected:
+        decl = dict(claim.declarations or {})
+        decl["driver_had_valid_licence"] = False
+        claim.declarations = decl
+
+    claim_input = {
+        "claim_id": claim.claim_id,
+        "policy_no": claim.policy_no,
+        "claim_type": claim.claim_type,
+        "incident_date": claim.incident_date,
+        "reported_at": claim.reported_at,
+        "garage_id": claim.garage_id,
+        "declarations": claim.declarations or {},
+        "documents_submitted": submitted,
+        "estimate": claim.estimate or [],
+    }
+    garage = db.query(Garage).filter(Garage.garage_id == claim.garage_id).first()
+    prior = [
+        {"status": c.status, "incident_date": c.incident_date, "policy_no": c.policy_no}
+        for c in db.query(Claim).filter(Claim.policy_no == claim.policy_no).all()
+        if c.claim_id != claim.claim_id
+    ]
+    result = route_claim(
+        claim_input,
+        policy_dict(policy),
+        {"garage_id": garage.garage_id, "name": garage.name, "network": garage.network} if garage else {},
+        prior,
+    )
+
+    from_status = claim.status
+    if result["status"] != from_status or licence_rejected:
+        claim.status = result["status"]
+        claim.status_updated_at = now_ist()
+        claim.estimated_payable_inr = result["estimated_payable_inr"]
+        claim.missing_documents = result["missing_documents"]
+        trace = dict(claim.engine_trace or {})
+        trace.update(
+            {
+                "engine": result["trace"],
+                "flags": result["flags"],
+                "payout": result.get("payout_info"),
+                "ncb_at_stake_inr": result.get("ncb_at_stake_inr"),
+                "integrity": result.get("integrity", []),
+            }
+        )
+        claim.engine_trace = trace
+        _event(db, claim_id, actor="engine", kind="status_change",
+               message=result["trace"][-1]["reason"],
+               from_status=from_status, to_status=result["status"])
+        payload = {
+            "missing_documents": result["missing_documents"],
+            "estimated_payable_inr": result["estimated_payable_inr"],
+            "ncb_at_stake_inr": result.get("ncb_at_stake_inr"),
+        }
+        for template in _new_notifications(db, claim_id, result["notifications"]):
+            _notify(db, claim_id, template, payload)
+
+    for entry in updated:
+        if entry["status"] == "rejected":
+            _event(db, claim_id, actor="system", kind="note",
+                   message=f"{entry['doc_type'].replace('_', ' ')} failed verification: {entry['note']}")
+    db.commit()
+    return get_claim(claim_id, db)
+
+
+# ---------- customer ↔ ops chat ----------
+
+
+class ChatBody(BaseModel):
+    message: str
+    from_role: str = "customer"  # customer | ops
+
+
+@router.post("/claims/{claim_id}/chat")
+def chat(claim_id: str, body: ChatBody, db: Session = Depends(get_db)):
+    """Two-way conversation between the customer and the claims desk, open until
+    the claim is approved/settled/closed."""
+    claim = db.query(Claim).filter(Claim.claim_id == claim_id).first()
+    if not claim:
+        raise HTTPException(status_code=404, detail="Claim not found.")
+    if claim.status in TERMINAL_STATUSES:
+        raise HTTPException(
+            status_code=422,
+            detail="This claim is closed — the conversation is read-only. Please contact support for anything further.",
+        )
+    if not body.message.strip():
+        raise HTTPException(status_code=422, detail="Message cannot be empty.")
+    if body.from_role not in ("customer", "ops"):
+        raise HTTPException(status_code=422, detail="Unknown sender.")
+
+    _event(db, claim_id, actor=body.from_role, kind="chat", message=body.message.strip())
+    if body.from_role == "ops":
+        _notify(db, claim_id, "CUSTOM_MESSAGE", {"message": body.message.strip()})
     db.commit()
     return get_claim(claim_id, db)

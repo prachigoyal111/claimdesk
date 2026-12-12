@@ -57,6 +57,7 @@ class Claim(Base):
     engine_trace: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     photos: Mapped[List] = mapped_column(JSON, default=list)
     docs_verified: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    doc_uploads: Mapped[List] = mapped_column(JSON, default=list)
 
 
 class ClaimEvent(Base):

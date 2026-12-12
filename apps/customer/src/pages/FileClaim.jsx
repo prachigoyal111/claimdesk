@@ -61,6 +61,8 @@ function DocLine({ doc }) {
   return <li>📎 {DOC_LABELS[doc] || doc}</li>;
 }
 
+const inr = (n) => `₹${(n || 0).toLocaleString("en-IN")}`;
+
 export default function FileClaim() {
   const { policyNo: urlPolicy, regNo: urlReg } = useParams();
   const navigate = useNavigate();
@@ -83,7 +85,7 @@ export default function FileClaim() {
   // step 3 — garage, docs, photos (no estimate: the surveyor assesses)
   const [garages, setGarages] = useState([]);
   const [garageId, setGarageId] = useState("");
-  const [docs, setDocs] = useState([]);
+  const [docInputs, setDocInputs] = useState({});
   const [photos, setPhotos] = useState([]);
 
   // step 4 — submit
@@ -129,12 +131,41 @@ export default function FileClaim() {
       .garages()
       .then(setGarages)
       .catch((e) => setError(e.message));
-    setDocs(DOC_LIST[claimType] || []);
+    // Document upload cards: prefilled with what we know from the policy.
+    const init = {};
+    for (const d of DOC_LIST[claimType] || []) {
+      if (d === "REPAIR_ESTIMATE" || d === "PHOTOS") continue; // surveyor prepares / photo section covers
+      if (d === "RC")
+        init[d] = { file: null, fields: { reg_no: policy?.vehicle?.reg_no || "", owner_name: policy?.holder_first_name || "" } };
+      else if (d === "DRIVING_LICENCE")
+        init[d] = { file: null, fields: { licence_no: "", holder_name: policy?.holder_first_name || "", expiry_date: "" } };
+      else if (d === "FIR") init[d] = { file: null, fields: { fir_no: "" } };
+      else if (d === "BOTH_KEYS") init[d] = { file: null, fields: { confirmed: false } };
+    }
+    setDocInputs(init);
     setStep(2);
   }
 
-  function toggleDoc(doc) {
-    setDocs(docs.includes(doc) ? docs.filter((d) => d !== doc) : [...docs, doc]);
+  function updateDocInput(doc, patch) {
+    setDocInputs((prev) => ({ ...prev, [doc]: { ...prev[doc], ...patch } }));
+  }
+
+  function updateDocField(doc, field, value) {
+    setDocInputs((prev) => ({
+      ...prev,
+      [doc]: { ...prev[doc], fields: { ...prev[doc].fields, [field]: value } },
+    }));
+  }
+
+  function docReady(doc) {
+    const input = docInputs[doc];
+    if (!input) return false;
+    if (doc === "DRIVING_LICENCE")
+      return Boolean(input.fields.licence_no?.trim() && input.fields.expiry_date);
+    if (doc === "FIR") return Boolean(input.fields.fir_no?.trim());
+    if (doc === "BOTH_KEYS") return Boolean(input.fields.confirmed);
+    if (doc === "RC") return Boolean(input.fields.reg_no?.trim());
+    return Boolean(input.file);
   }
 
   function onPhotosPicked(e) {
@@ -163,6 +194,14 @@ export default function FileClaim() {
     }
   }
 
+  async function fileToBase64(file) {
+    return new Promise((resolve) => {
+      const r = new FileReader();
+      r.onload = () => resolve({ name: file.name, data_base64: r.result });
+      r.readAsDataURL(file);
+    });
+  }
+
   async function submit() {
     setSubmitting(true);
     setError("");
@@ -179,11 +218,25 @@ export default function FileClaim() {
           alcohol_involved: false,
           commercial_use: false,
         },
-        documents_submitted: docs,
+        documents_submitted: [],
         estimate: [],
       });
       await uploadPhotos(d.claim_id);
-      setResult(d);
+
+      // upload the documents with their key fields — the backend validates each one
+      const documents = [];
+      for (const [doc, input] of Object.entries(docInputs)) {
+        if (!docReady(doc)) continue;
+        const f = input.file ? await fileToBase64(input.file) : { name: "", data_base64: "" };
+        documents.push({ doc_type: doc, name: f.name, data_base64: f.data_base64, fields: input.fields });
+      }
+      let claim = null;
+      if (documents.length) {
+        claim = await api.uploadDocuments(d.claim_id, documents);
+      } else {
+        claim = await api.getClaim(d.claim_id);
+      }
+      setResult(claim);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -191,30 +244,64 @@ export default function FileClaim() {
     }
   }
 
+  const TERMINAL = ["APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"];
+
   // ---------- submitted success screen ----------
   if (result) {
+    const rejectedDocs = (result.doc_uploads || []).filter((d) => d.status === "rejected");
+    const warningDocs = (result.doc_uploads || []).filter((d) => d.status === "warning");
     return (
       <div className="max-w-xl mx-auto px-5 py-16 text-center">
-        <div className="w-16 h-16 mx-auto rounded-full bg-leaf-500/10 grid place-items-center text-3xl">
-          ✅
+        <div
+          className={`w-16 h-16 mx-auto rounded-full grid place-items-center text-3xl ${
+            rejectedDocs.length ? "bg-red-500/10" : "bg-leaf-500/10"
+          }`}
+        >
+          {rejectedDocs.length ? "⚠️" : "✅"}
         </div>
-        <h1 className="mt-5 text-2xl font-bold">We've got your claim</h1>
+        <h1 className="mt-5 text-2xl font-bold">
+          {rejectedDocs.length ? "There's a problem with a document" : "We've got your claim"}
+        </h1>
         <p className="mt-2 text-ink-700">
           Claim <span className="font-semibold">{result.claim_id}</span> is filed.
           {uploading && " Finishing your photo upload…"}
         </p>
 
         <div className="mt-8 rounded-2xl bg-white border border-cream-200 p-6 text-left space-y-4">
+          {result.estimated_payable_inr != null && result.estimated_payable_inr > 0 && (
+            <div>
+              <p className="text-xs uppercase tracking-wide text-ink-500">Estimated payout</p>
+              <p className="text-2xl font-bold text-leaf-500">{inr(result.estimated_payable_inr)}</p>
+            </div>
+          )}
           <div>
             <p className="text-xs uppercase tracking-wide text-ink-500">Status</p>
             <p className="font-semibold">
-              {result.status === "SURVEY_PENDING"
-                ? "Surveyor inspection in progress"
-                : result.status === "DOCS_PENDING"
-                  ? "Waiting for documents"
-                  : result.status.replaceAll("_", " ").toLowerCase()}
+              {result.status_info?.label || result.status.replaceAll("_", " ").toLowerCase()}
             </p>
+            {result.status_info?.next && (
+              <p className="mt-1 text-sm text-ink-700">{result.status_info.next}</p>
+            )}
           </div>
+          {rejectedDocs.length > 0 && (
+            <div className="rounded-xl bg-red-50 border border-red-200 p-4">
+              <p className="text-sm font-medium text-red-700">Document problems</p>
+              <ul className="mt-1.5 space-y-1.5 text-sm text-red-700">
+                {rejectedDocs.map((d, i) => (
+                  <li key={i}>
+                    <span className="font-medium">{d.doc_type.replaceAll("_", " ")}</span> — {d.note}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {warningDocs.length > 0 && (
+            <ul className="space-y-1.5 text-sm text-amber-soft">
+              {warningDocs.map((d, i) => (
+                <li key={i}>⚠ {d.note}</li>
+              ))}
+            </ul>
+          )}
           {result.missing_documents.length > 0 && (
             <div>
               <p className="text-xs uppercase tracking-wide text-ink-500">Still needed from you</p>
@@ -454,25 +541,108 @@ export default function FileClaim() {
           </div>
 
           <div>
-            <p className="text-sm font-medium">Documents you have with you</p>
+            <p className="text-sm font-medium">Upload your documents</p>
             <p className="text-sm text-ink-500">
-              Tick what you can get hold of — the surveyor will verify them on inspection.
+              Snap a photo of each document and fill in its details — we verify them automatically.
             </p>
-            <div className="mt-2 flex flex-wrap gap-2">
-              {DOC_LIST[claimType].map((d) => (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => toggleDoc(d)}
-                  className={`rounded-full border px-4 py-2 text-sm transition ${
-                    docs.includes(d)
-                      ? "border-leaf-500 bg-leaf-500/10 text-leaf-500"
-                      : "border-cream-200 bg-white hover:border-peach-300"
-                  }`}
-                >
-                  {docs.includes(d) ? "✓" : "○"} {DOC_LABELS[d]}
-                </button>
-              ))}
+            <div className="mt-3 space-y-3">
+              {(DOC_LIST[claimType] || [])
+                .filter((d) => d !== "REPAIR_ESTIMATE" && d !== "PHOTOS")
+                .map((doc) => {
+                  const input = docInputs[doc] || { fields: {} };
+                  const ready = docReady(doc);
+                  return (
+                    <div
+                      key={doc}
+                      className={`rounded-2xl border p-4 transition ${
+                        ready ? "border-leaf-500/50 bg-leaf-500/5" : "border-cream-200 bg-white"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <p className="text-sm font-medium">{DOC_LABELS[doc]}</p>
+                        {ready && <span className="text-leaf-500 text-sm font-medium">✓ ready</span>}
+                      </div>
+
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => updateDocInput(doc, { file: e.target.files?.[0] || null })}
+                        className="mt-2 text-xs file:mr-2 file:rounded-lg file:border-0 file:bg-cream-100 file:px-3 file:py-2 file:font-medium file:text-peach-600"
+                      />
+                      {input.file && (
+                        <p className="mt-0.5 text-xs text-ink-500">{input.file.name}</p>
+                      )}
+
+                      {doc === "RC" && (
+                        <div className="mt-2 grid grid-cols-2 gap-2">
+                          <input
+                            value={input.fields.reg_no || ""}
+                            onChange={(e) => updateDocField(doc, "reg_no", e.target.value.toUpperCase())}
+                            placeholder="Registration no."
+                            className="rounded-xl border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500"
+                          />
+                          <input
+                            value={input.fields.owner_name || ""}
+                            onChange={(e) => updateDocField(doc, "owner_name", e.target.value)}
+                            placeholder="Owner name"
+                            className="rounded-xl border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500"
+                          />
+                        </div>
+                      )}
+                      {doc === "DRIVING_LICENCE" && (
+                        <div className="mt-2 grid grid-cols-2 gap-2">
+                          <input
+                            value={input.fields.licence_no || ""}
+                            onChange={(e) => updateDocField(doc, "licence_no", e.target.value)}
+                            placeholder="Licence number"
+                            className="rounded-xl border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500"
+                          />
+                          <label className="text-xs text-ink-500">
+                            Expiry date
+                            <input
+                              type="date"
+                              value={input.fields.expiry_date || ""}
+                              onChange={(e) => updateDocField(doc, "expiry_date", e.target.value)}
+                              className="mt-0.5 w-full rounded-xl border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500"
+                            />
+                          </label>
+                          <input
+                            value={input.fields.holder_name || ""}
+                            onChange={(e) => updateDocField(doc, "holder_name", e.target.value)}
+                            placeholder="Name on licence"
+                            className="col-span-2 rounded-xl border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500"
+                          />
+                        </div>
+                      )}
+                      {doc === "FIR" && (
+                        <input
+                          value={input.fields.fir_no || ""}
+                          onChange={(e) => updateDocField(doc, "fir_no", e.target.value)}
+                          placeholder="FIR number"
+                          className="mt-2 w-full rounded-xl border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500"
+                        />
+                      )}
+                      {doc === "BOTH_KEYS" && (
+                        <button
+                          type="button"
+                          onClick={() => updateDocField(doc, "confirmed", !input.fields.confirmed)}
+                          className={`mt-2 rounded-full border px-4 py-2 text-sm transition ${
+                            input.fields.confirmed
+                              ? "border-leaf-500 bg-leaf-500/10 text-leaf-500"
+                              : "border-cream-200 hover:border-peach-300"
+                          }`}
+                        >
+                          {input.fields.confirmed ? "✓" : "○"} I have both keys
+                        </button>
+                      )}
+                      <p className="mt-2 text-[11px] text-ink-500">
+                        {doc === "DRIVING_LICENCE"
+                          ? "We check the licence is valid on the incident date — an expired licence means the claim can't be covered."
+                          : "Details are auto-checked against your policy the moment you file."}
+                      </p>
+                    </div>
+                  );
+                })}
             </div>
           </div>
 
@@ -533,7 +703,12 @@ export default function FileClaim() {
               ["Incident date", incidentDate],
               ["Cause", cause === "Something else" ? `Other — ${causeOther}` : cause],
               ["Garage", garages.find((g) => g.garage_id === garageId)?.name],
-              ["Documents provided", docs.length ? docs.map((d) => DOC_LABELS[d]).join(", ") : "None yet"],
+              [
+                "Documents uploaded",
+                Object.entries(docInputs).filter(([d]) => docReady(d)).length
+                  ? `${Object.entries(docInputs).filter(([d]) => docReady(d)).length} ready (auto-verified on filing)`
+                  : "None yet",
+              ],
               ["Photos", photos.length ? `${photos.length} attached` : "None"],
               ["Damage assessment", "A surveyor will inspect and itemise it — nothing for you to do"],
             ].map(([k, v]) => (
