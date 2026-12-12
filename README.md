@@ -46,3 +46,15 @@ Detailed diagram: see README section "Architecture diagram" (Mermaid) — added 
 
 Base URL: http://localhost:8000 — full endpoint documentation at code freeze,
 interactive docs meanwhile at http://localhost:8000/docs
+
+### Copilot (L3) model configuration
+
+The ops copilot uses an OpenAI-compatible endpoint. Point it at any gateway via the gitignored `services/api/.env` (real env vars take precedence):
+
+```
+CLAIMDESK_LLM_BASE_URL=https://...   # e.g. the buildathon bifrost gateway
+CLAIMDESK_LLM_API_KEY=sk-...
+CLAIMDESK_LLM_MODEL=vultr/glm-5.3-flash
+```
+
+With no key configured, every copilot capability falls back to its deterministic path — the demo never breaks. The UI labels each answer `✨ <model>` or `⚙️ deterministic` honestly. Note: reasoning models need `max_tokens` headroom (2000+); the client already handles this.
