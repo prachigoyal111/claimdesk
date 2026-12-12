@@ -152,7 +152,7 @@ def _ask_core(ctx: dict, question: str) -> str:
 
 # ---------- LLM layer ----------
 
-def _llm(question: str, ctx_text: str, max_tokens: int = 500) -> str | None:
+def _llm(question: str, ctx_text: str, max_tokens: int = 2000) -> str | None:
     return llm.chat(
         [
             {"role": "system", "content": SYSTEM},
@@ -160,6 +160,11 @@ def _llm(question: str, ctx_text: str, max_tokens: int = 500) -> str | None:
         ],
         max_tokens=max_tokens,
     )
+
+
+def _mode(answer, llm_answer) -> str:
+    """Honest labeling: 'llm' only when the LLM's words were actually used."""
+    return "llm" if llm_answer and answer == llm_answer else "deterministic"
 
 
 # ---------- public API ----------
@@ -175,17 +180,19 @@ def run(db, claim, capability: str, text: str) -> dict:
         prompt = ("Explain this claim to the surveyor in 2-4 short sentences: why it is in its current status, "
                   "how the payable amount was computed (depreciation per line, deductible), and anything that needs a human eye "
                   "(flags, document warnings). Use markdown bold for the key number.")
-        answer = _llm(prompt, ctx_text) or fallback
-        return {"capability": capability, "text": answer, "mode": "llm" if llm.llm_configured() else "deterministic"}
+        llm_answer = _llm(prompt, ctx_text)
+        answer = llm_answer or fallback
+        return {"capability": capability, "text": answer, "mode": _mode(answer, llm_answer)}
 
     if capability == "next_action":
         core = _next_action_core(ctx)
         prompt = ("What is the single best next action for the surveyor on this claim right now, considering its status, "
                   "SLA clock, flags and document checks? Answer in 2-3 sentences, concrete and calm. "
                   f"(A deterministic policy suggests: {core['text']} — agree, improve, or contradict it from the record.)")
-        answer = _llm(prompt, ctx_text) or core["text"]
+        llm_answer = _llm(prompt, ctx_text)
+        answer = llm_answer or core["text"]
         return {"capability": capability, "text": answer, "suggested_action": core["action"],
-                "mode": "llm" if llm.llm_configured() else "deterministic"}
+                "mode": _mode(answer, llm_answer)}
 
     if capability == "draft":
         fallback = _draft_core(ctx, text)
@@ -193,14 +200,16 @@ def run(db, claim, capability: str, text: str) -> dict:
                   f"The surveyor's intent: {text or 'general status update'}. "
                   "Ground every fact in the claim record (claim id, status, amounts, what's pending). "
                   "Warm and hopeful, never promising an outcome that isn't decided. Return only the message text.")
-        answer = _llm(prompt, ctx_text, max_tokens=250) or fallback
-        return {"capability": capability, "text": answer, "mode": "llm" if llm.llm_configured() else "deterministic"}
+        llm_answer = _llm(prompt, ctx_text, max_tokens=2000)
+        answer = llm_answer or fallback
+        return {"capability": capability, "text": answer, "mode": _mode(answer, llm_answer)}
 
     if capability == "ask":
         fallback = _ask_core(ctx, text)
         prompt = (f"The surveyor asks: {text}\n"
                   "Answer strictly from the claim record in 1-4 sentences. If the record doesn't contain the answer, say so plainly.")
-        answer = _llm(prompt, ctx_text) or fallback
-        return {"capability": capability, "text": answer, "mode": "llm" if llm.llm_configured() else "deterministic"}
+        llm_answer = _llm(prompt, ctx_text)
+        answer = llm_answer or fallback
+        return {"capability": capability, "text": answer, "mode": _mode(answer, llm_answer)}
 
     return {"capability": capability, "text": "Unknown capability.", "mode": "deterministic"}
