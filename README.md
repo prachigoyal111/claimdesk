@@ -214,6 +214,95 @@ budget needs headroom. The client already accounts for this.
 - Zero-dep exhaustion is counted from claim statuses within the policy year, per the
   playbook's definition of "approved".
 
+---
+
+## Database
+
+One SQLite file (`claimdesk.db`), five tables. The schema is deliberately boring —
+plain columns for the things we filter on (status, policy, dates), JSON columns for
+the things only the engine and the UI read (estimate lines, traces, uploads). No
+migrations to babysit; `make reset` rebuilds it from `data/*.json` in one second.
+
+```mermaid
+erDiagram
+    POLICY ||--o{ CLAIM : "files"
+    GARAGE ||--o{ CLAIM : "handles"
+    CLAIM ||--o{ CLAIM_EVENT : "audit trail"
+    CLAIM ||--o{ NOTIFICATION : "outbox"
+
+    POLICY {
+        string policy_no UK
+        string holder_first_name
+        string vehicle_reg_no
+        string first_registration_date
+        int idv_inr
+        string start_date
+        string end_date
+        bool zero_dep_addon
+        int ncb_percent
+        int base_od_premium_inr
+    }
+    GARAGE {
+        string garage_id UK
+        string name
+        string city
+        bool network "cashless only if true"
+    }
+    CLAIM {
+        string claim_id PK
+        string policy_no FK
+        string garage_id FK
+        string claim_type "accident | theft | flood | glass"
+        string incident_date
+        string reported_at
+        string status
+        string status_updated_at
+        json declarations "licence, alcohol, commercial use, cause"
+        json documents_submitted
+        json missing_documents
+        json estimate "surveyor's itemised lines"
+        json engine_trace "flags, payout, matched rule, integrity"
+        json doc_uploads "files + per-document validation notes"
+        json photos
+        int estimated_payable_inr
+        int approved_amount_inr
+        int reminders_sent
+    }
+    CLAIM_EVENT {
+        int id PK
+        string claim_id FK
+        string actor "customer | ops | engine | system"
+        string kind "filed | status_change | chat | note | reminder"
+        string from_status
+        string to_status
+        string message
+    }
+    NOTIFICATION {
+        int id PK
+        string claim_id FK
+        string to_role "customer | ops_lead"
+        string template "ACK | DOCS_MISSING | APPROVED | SLA_BREACH | ..."
+        json payload "amounts, reasons, missing docs"
+    }
+```
+
+A few choices worth explaining:
+
+- **`claim_events` powers two views.** The ops audit trail and the customer timeline
+  read the same rows, filtered by kind — so nothing that happened to a claim can ever
+  disagree between the two apps.
+- **`notifications` is a real outbox, not a log.** Rejections produce no customer row
+  until a human decides; the SLA job dedupes by template before inserting, which is
+  why a breached claim gets exactly one "running late" message no matter how many
+  times the job runs.
+- **`engine_trace` keeps the full reasoning** — matched rule, per-line payout maths,
+  integrity warnings — so any decision can be explained later, months after filing.
+- Statuses, amounts and dates are plain strings/ints because every consumer of this
+  database (engine, API, judges' script) speaks ISO dates and IST timestamps with no
+  timezone suffix. Simple on purpose.
+
+---
+
 ## Repo structure
 
 ```
