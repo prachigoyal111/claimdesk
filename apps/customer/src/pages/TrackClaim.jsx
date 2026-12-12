@@ -130,8 +130,6 @@ function PhotoUpload({ claimId, onDone }) {
   );
 }
 
-const inr = (n) => `₹${(n || 0).toLocaleString("en-IN")}`;
-
 const TERMINAL = ["APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"];
 
 function PayoutBreakdown({ claim }) {
