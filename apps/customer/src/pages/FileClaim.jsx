@@ -610,17 +610,37 @@ export default function FileClaim() {
                             value={input.fields.holder_name || ""}
                             onChange={(e) => updateDocField(doc, "holder_name", e.target.value)}
                             placeholder="Name on licence"
-                            className="col-span-2 rounded-xl border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500"
+                            className="rounded-xl border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500"
                           />
+                          <label className="text-xs text-ink-500">
+                            Issue date
+                            <input
+                              type="date"
+                              value={input.fields.issue_date || ""}
+                              onChange={(e) => updateDocField(doc, "issue_date", e.target.value)}
+                              className="mt-0.5 w-full rounded-xl border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500"
+                            />
+                          </label>
                         </div>
                       )}
                       {doc === "FIR" && (
-                        <input
-                          value={input.fields.fir_no || ""}
-                          onChange={(e) => updateDocField(doc, "fir_no", e.target.value)}
-                          placeholder="FIR number"
-                          className="mt-2 w-full rounded-xl border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500"
-                        />
+                        <div className="mt-2 grid grid-cols-2 gap-2">
+                          <input
+                            value={input.fields.fir_no || ""}
+                            onChange={(e) => updateDocField(doc, "fir_no", e.target.value)}
+                            placeholder="FIR number"
+                            className="rounded-xl border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500"
+                          />
+                          <label className="text-xs text-ink-500">
+                            FIR date
+                            <input
+                              type="date"
+                              value={input.fields.fir_date || ""}
+                              onChange={(e) => updateDocField(doc, "fir_date", e.target.value)}
+                              className="mt-0.5 w-full rounded-xl border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500"
+                            />
+                          </label>
+                        </div>
                       )}
                       {doc === "BOTH_KEYS" && (
                         <button
@@ -637,7 +657,7 @@ export default function FileClaim() {
                       )}
                       <p className="mt-2 text-[11px] text-ink-500">
                         {doc === "DRIVING_LICENCE"
-                          ? "We check the licence is valid on the incident date — an expired licence means the claim can't be covered."
+                          ? "We check the licence was valid on the incident date — expired or issued-after means the claim can't be covered."
                           : "Details are auto-checked against your policy the moment you file."}
                       </p>
                     </div>

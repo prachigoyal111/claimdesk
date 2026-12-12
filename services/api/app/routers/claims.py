@@ -732,40 +732,77 @@ def _validate_document(doc: DocUploadItem, policy: Policy, incident_date: str) -
     entry = {"doc_type": doc.doc_type, "name": doc.name, "fields": f,
              "status": "verified", "note": "", "file": None}
 
+    def warn(text):
+        entry["status"] = "warning"
+        entry["note"] = (entry["note"] + " " if entry["note"] else "") + text
+
+    def reject(text):
+        entry["status"] = "rejected"
+        entry["note"] = (entry["note"] + " " if entry["note"] else "") + text
+
     if doc.doc_type == "DRIVING_LICENCE":
         licence_no = (f.get("licence_no") or "").strip()
         expiry = (f.get("expiry_date") or "").strip()
+        issue = (f.get("issue_date") or "").strip()
         holder = (f.get("holder_name") or "").strip().lower()
         if not licence_no:
-            entry["status"], entry["note"] = "rejected", "Licence number is missing — a valid licence is required (M-6)."
-        elif expiry and expiry < incident_date:
-            entry["status"], entry["note"] = (
-                "rejected",
-                f"Licence expired on {expiry}, before the incident on {incident_date}. Not a valid licence (M-6).",
+            reject("Licence number is missing — a valid licence is required (M-6).")
+        elif len(licence_no.replace(" ", "")) < 8:
+            warn("That licence number looks too short to be complete — double-check it against the card.")
+        if issue and issue > incident_date:
+            reject(
+                f"Licence was issued on {issue}, AFTER the incident on {incident_date} — "
+                "the driver wasn't licensed when it happened (M-6)."
             )
-        elif holder and policy and holder != policy.holder_first_name.lower():
-            entry["status"], entry["note"] = (
-                "warning",
-                f"Licence name '{f.get('holder_name')}' doesn't match the policyholder ({policy.holder_first_name}). Verify who was driving.",
+        if expiry and expiry < incident_date:
+            reject(
+                f"Licence expired on {expiry}, before the incident on {incident_date}. "
+                "Not a valid licence (M-6)."
+            )
+        if holder and policy and holder != policy.holder_first_name.lower():
+            warn(
+                f"Licence name '{f.get('holder_name')}' doesn't match the policyholder "
+                f"({policy.holder_first_name}). Verify who was driving."
             )
     elif doc.doc_type == "RC":
         reg = (f.get("reg_no") or "").replace(" ", "").upper()
         vehicle_reg = (policy.vehicle_reg_no if policy else "").replace(" ", "").upper()
         if reg and vehicle_reg and reg != vehicle_reg:
-            entry["status"], entry["note"] = (
-                "warning",
-                f"RC registration {reg} doesn't match the insured vehicle ({vehicle_reg}). Verify the vehicle.",
+            warn(
+                f"RC registration {reg} doesn't match the insured vehicle ({vehicle_reg}). "
+                "Verify the vehicle."
             )
         owner = (f.get("owner_name") or "").strip().lower()
         if owner and policy and owner != policy.holder_first_name.lower():
             entry["note"] = (entry["note"] + " " if entry["note"] else "") + \
                 f"RC owner '{f.get('owner_name')}' differs from the policyholder ({policy.holder_first_name})."
+        vehicle_class = (f.get("vehicle_class") or "").lower()
+        if any(k in vehicle_class for k in ("commercial", "taxi", "transport", "goods", "public carrier")):
+            warn(
+                "RC shows a commercial vehicle class — a private-car policy doesn't cover "
+                "commercial use (M-6). Confirm how the car is used."
+            )
+        fitness = (f.get("fitness_valid_till") or "").strip()
+        if fitness and fitness < incident_date:
+            warn(f"RC fitness certificate expired on {fitness}, before the incident — the car wasn't roadworthy on paper.")
     elif doc.doc_type == "FIR":
         if not (f.get("fir_no") or "").strip():
-            entry["status"], entry["note"] = "rejected", "FIR number is missing — theft claims need a filed FIR."
+            reject("FIR number is missing — theft claims need a filed FIR.")
+        fir_date = (f.get("fir_date") or "").strip()
+        if fir_date and fir_date < incident_date:
+            reject(f"FIR is dated {fir_date}, before the incident on {incident_date} — that can't be right.")
+        elif fir_date:
+            from datetime import date
+
+            gap = (date.fromisoformat(fir_date) - date.fromisoformat(incident_date)).days
+            if gap > 7:
+                warn(f"FIR was filed {gap} days after the incident — verify why it was delayed.")
     elif doc.doc_type == "BOTH_KEYS":
         if not f.get("confirmed"):
-            entry["status"], entry["note"] = "rejected", "Both keys must be available for a theft claim."
+            reject("Both keys must be available for a theft claim.")
+    elif doc.doc_type == "PHOTOS":
+        if not f.get("count"):
+            warn("No photos attached — without photos the surveyor has nothing to compare the damage against.")
     return entry
 
 
@@ -880,6 +917,11 @@ def upload_documents(claim_id: str, body: DocsUpload, db: Session = Depends(get_
         if entry["status"] == "rejected":
             _event(db, claim_id, actor="system", kind="note",
                    message=f"{entry['doc_type'].replace('_', ' ')} failed verification: {entry['note']}")
+    received = [e["doc_type"] for e in updated if e["status"] in ("verified", "warning")]
+    if received:
+        _event(db, claim_id, actor="customer", kind="docs_received",
+               message=f"Documents uploaded: {', '.join(received)}")
+        _notify(db, claim_id, "DOCS_RECEIVED", {"received": received})
     db.commit()
     return get_claim(claim_id, db)
 

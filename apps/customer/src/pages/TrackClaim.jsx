@@ -5,6 +5,7 @@ import { api } from "../api.js";
 const TEMPLATE_COPY = {
   ACK: { icon: "📨", title: "We've received your claim" },
   DOCS_MISSING: { icon: "📎", title: "Documents still needed" },
+  DOCS_RECEIVED: { icon: "✅", title: "Documents received — thank you" },
   APPROVED: { icon: "🎉", title: "Your claim is approved" },
   SETTLED: { icon: "🤝", title: "Claim settled" },
   NCB_ADVISORY: { icon: "🤔", title: "A decision for you to make" },
@@ -17,22 +18,49 @@ const TEMPLATE_COPY = {
 
 const inr = (n) => `₹${(n || 0).toLocaleString("en-IN")}`;
 
-function NotificationCard({ n }) {
+const TERMINAL = ["APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"];
+
+function NotificationCard({ n, claim }) {
   const copy = TEMPLATE_COPY[n.template] || { icon: "✉️", title: n.template };
   const p = n.payload || {};
+  // A DOCS_MISSING message is history — show what (if anything) is still outstanding
+  // now, instead of repeating the original list forever.
+  const outstanding =
+    n.template === "DOCS_MISSING"
+      ? (p.missing_documents || []).filter(
+          (d) => !(claim?.documents_submitted || []).includes(d)
+        )
+      : [];
+  const resolved = n.template === "DOCS_MISSING" && outstanding.length === 0;
   return (
-    <div className="rounded-2xl bg-white border border-cream-200 px-5 py-4 flex gap-3 items-start">
-      <span className="text-lg">{copy.icon}</span>
+    <div
+      className={`rounded-2xl bg-white border px-5 py-4 flex gap-3 items-start ${
+        resolved ? "border-leaf-500/40 opacity-80" : "border-cream-200"
+      }`}
+    >
+      <span className="text-lg">{resolved ? "✅" : copy.icon}</span>
       <div className="flex-1">
-        <p className="font-medium text-sm">{copy.title}</p>
+        <p className="font-medium text-sm">
+          {resolved ? "Documents were needed — all received now" : copy.title}
+        </p>
         <p className="text-xs text-ink-500 mt-0.5">{n.created_at.replace("T", " · ")} IST</p>
 
-        {n.template === "DOCS_MISSING" && p.missing_documents?.length > 0 && (
+        {!resolved && n.template === "DOCS_MISSING" && outstanding.length > 0 && (
           <ul className="mt-1.5 space-y-0.5 text-sm text-ink-700">
-            {p.missing_documents.map((d) => (
-              <li key={d}>📎 {d.replaceAll("_", " ").toLowerCase()}</li>
+            {outstanding.map((d) => (
+              <li key={d}>
+                📎{" "}
+                {d === "REPAIR_ESTIMATE"
+                  ? "Repair estimate — the surveyor handles this"
+                  : d.replaceAll("_", " ").toLowerCase()}
+              </li>
             ))}
           </ul>
+        )}
+        {n.template === "DOCS_RECEIVED" && p.received?.length > 0 && (
+          <p className="mt-1 text-sm text-ink-700">
+            {p.received.join(", ").replaceAll("_", " ").toLowerCase()} — verified and on file.
+          </p>
         )}
         {n.template === "APPROVED" && p.amount_inr != null && (
           <p className="mt-1 text-sm text-leaf-500 font-semibold">Payout: {inr(p.amount_inr)}</p>
@@ -129,8 +157,6 @@ function PhotoUpload({ claimId, onDone }) {
     </div>
   );
 }
-
-const TERMINAL = ["APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"];
 
 function PayoutBreakdown({ claim }) {
   const payout = claim.engine_trace?.payout;
@@ -374,16 +400,22 @@ function DocUploadPanel({ claim, onDone }) {
                   <div className="mt-2 grid grid-cols-2 gap-2">
                     <input value={i.fields.reg_no || ""} onChange={(e) => field(doc, "reg_no", e.target.value.toUpperCase())} placeholder="Registration no." className="rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
                     <input value={i.fields.owner_name || ""} onChange={(e) => field(doc, "owner_name", e.target.value)} placeholder="Owner name" className="rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
+                    <input value={i.fields.vehicle_class || ""} onChange={(e) => field(doc, "vehicle_class", e.target.value)} placeholder="Vehicle class (e.g. LMV — private)" className="col-span-2 rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
                   </div>
                 )}
                 {doc === "DRIVING_LICENCE" && (
                   <div className="mt-2 grid grid-cols-2 gap-2">
                     <input value={i.fields.licence_no || ""} onChange={(e) => field(doc, "licence_no", e.target.value)} placeholder="Licence number" className="rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
                     <input type="date" value={i.fields.expiry_date || ""} onChange={(e) => field(doc, "expiry_date", e.target.value)} className="rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
+                    <input type="date" value={i.fields.issue_date || ""} onChange={(e) => field(doc, "issue_date", e.target.value)} className="rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" placeholder="" />
+                    <input value={i.fields.holder_name || ""} onChange={(e) => field(doc, "holder_name", e.target.value)} placeholder="Name on licence" className="rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
                   </div>
                 )}
                 {doc === "FIR" && (
-                  <input value={i.fields.fir_no || ""} onChange={(e) => field(doc, "fir_no", e.target.value)} placeholder="FIR number" className="mt-2 w-full rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
+                  <div className="mt-2 grid grid-cols-2 gap-2">
+                    <input value={i.fields.fir_no || ""} onChange={(e) => field(doc, "fir_no", e.target.value)} placeholder="FIR number" className="rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
+                    <input type="date" value={i.fields.fir_date || ""} onChange={(e) => field(doc, "fir_date", e.target.value)} className="rounded-lg border border-cream-200 px-3 py-2 text-sm outline-none focus:border-peach-500" />
+                  </div>
                 )}
                 {doc === "BOTH_KEYS" && (
                   <button type="button" onClick={() => field(doc, "confirmed", !i.fields.confirmed)} className={`mt-2 rounded-full border px-4 py-1.5 text-sm ${i.fields.confirmed ? "border-leaf-500 bg-leaf-500/10 text-leaf-500" : "border-cream-200"}`}>
@@ -516,7 +548,7 @@ export default function TrackClaim() {
               <h2 className="font-semibold mb-2">Messages from us</h2>
               <div className="space-y-2">
                 {[...claim.notifications].reverse().map((n) => (
-                  <NotificationCard key={n.id} n={n} />
+                  <NotificationCard key={n.id} n={n} claim={claim} />
                 ))}
               </div>
             </section>
